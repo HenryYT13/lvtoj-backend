@@ -1,0 +1,103 @@
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
+
+from ..auth import get_current_user, get_optional_user
+from ..database import get_db
+from ..models import Problem, Submission, User
+from ..schemas import SubmissionCreate, SubmissionDetail, SubmissionOut
+
+router = APIRouter(prefix="/api/submissions", tags=["submissions"])
+
+
+def _out(s: Submission, detail: bool = False):
+    data = dict(
+        id=s.id,
+        user_id=s.user_id,
+        username=s.user.username,
+        problem_id=s.problem_id,
+        problem_code=s.problem.code,
+        problem_title=s.problem.title,
+        contest_id=s.contest_id,
+        language=s.language,
+        verdict=s.verdict,
+        execution_time_ms=s.execution_time_ms,
+        passed_tests=s.passed_tests,
+        total_tests=s.total_tests,
+        created_at=s.created_at,
+    )
+    if detail:
+        return SubmissionDetail(source_code=s.source_code, **data)
+    return SubmissionOut(**data)
+
+
+@router.post("", response_model=SubmissionOut, status_code=201)
+def create_submission(
+    body: SubmissionCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    p = db.get(Problem, body.problem_id)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    if body.passed_tests > body.total_tests:
+        raise HTTPException(400, "passed_tests > total_tests")
+
+    s = Submission(user_id=user.id, **body.model_dump())
+    db.add(s)
+    db.commit()
+    s.user, s.problem = user, p
+    return _out(s)
+
+
+@router.get("", response_model=List[SubmissionOut])
+def list_submissions(
+    user_id: Optional[int] = None,
+    problem_id: Optional[int] = None,
+    contest_id: Optional[int] = None,
+    verdict: Optional[str] = None,
+    language: Optional[str] = None,
+    mine: bool = False,
+    since_id: Optional[int] = Query(None, description="Only return submissions with id > since_id (for live polling)"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current: Optional[User] = Depends(get_optional_user),
+):
+    stmt = (
+        select(Submission)
+        .options(joinedload(Submission.user), joinedload(Submission.problem))
+        .order_by(Submission.id.desc())
+    )
+
+    if mine:
+        if not current:
+            raise HTTPException(401, "Not authenticated")
+        user_id = current.id
+
+    if user_id:
+        stmt = stmt.where(Submission.user_id == user_id)
+    if problem_id:
+        stmt = stmt.where(Submission.problem_id == problem_id)
+    if contest_id:
+        stmt = stmt.where(Submission.contest_id == contest_id)
+    if verdict and verdict != "ALL":
+        stmt = stmt.where(Submission.verdict == verdict)
+    if language and language != "ALL":
+        stmt = stmt.where(Submission.language == language)
+    if since_id:
+        stmt = stmt.where(Submission.id > since_id)
+
+    return [_out(s) for s in db.scalars(stmt.offset(offset).limit(limit)).all()]
+
+
+@router.get("/{sid}", response_model=SubmissionDetail)
+def get_submission(sid: int, db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+    s = db.get(Submission, sid)
+    if not s:
+        raise HTTPException(404, "Submission not found")
+    if s.user_id != current.id and current.role != "admin":
+        raise HTTPException(403, "You can only view your own source code")
+    return _out(s, detail=True)

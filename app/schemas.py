@@ -1,0 +1,255 @@
+from datetime import datetime
+from typing import Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
+Language = Literal["cpp17", "python3"]
+
+
+class ORM(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# ---- auth / users ----
+class UserCreate(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=6, max_length=128)
+
+
+class UserOut(ORM):
+    id: int
+    username: str
+    role: str
+    created_at: datetime
+
+
+class UserUpdate(BaseModel):
+    role: Optional[Literal["student", "admin"]] = None
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+# ---- test cases ----
+class TestCaseBase(BaseModel):
+    input_data: str = ""
+    expected_output: str = ""
+    is_sample: bool = False
+    order_index: int = 0
+
+
+class TestCaseCreate(TestCaseBase):
+    pass
+
+
+class TestCaseOut(ORM, TestCaseBase):
+    id: int
+    problem_id: int
+
+
+# ---- problems ----
+class ProblemBase(BaseModel):
+    code: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    title: str = Field(min_length=1, max_length=200)
+    statement_md: str = ""
+    difficulty: Literal["easy", "medium", "hard"] = "easy"
+    tags: str = ""
+    category: str = "Chưa phân loại"
+    points: float = 100.0
+    is_public: bool = True
+    time_limit_ms: int = Field(default=1000, ge=100, le=20000)
+    memory_limit_mb: int = Field(default=256, ge=16, le=2048)
+    io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
+    sample_input: str = ""
+    sample_output: str = ""
+
+
+class ProblemCreate(ProblemBase):
+    test_cases: List[TestCaseCreate] = []
+
+
+class ProblemUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
+    title: Optional[str] = None
+    statement_md: Optional[str] = None
+    difficulty: Optional[Literal["easy", "medium", "hard"]] = None
+    tags: Optional[str] = None
+    category: Optional[str] = None
+    points: Optional[float] = None
+    is_public: Optional[bool] = None
+    time_limit_ms: Optional[int] = Field(default=None, ge=100, le=20000)
+    memory_limit_mb: Optional[int] = Field(default=None, ge=16, le=2048)
+    io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
+    sample_input: Optional[str] = None
+    sample_output: Optional[str] = None
+
+
+class ProblemListItem(ORM):
+    id: int
+    code: str
+    title: str
+    difficulty: str
+    tags: str
+    category: str = "Chưa phân loại"
+    points: float = 100.0
+    is_public: bool = True
+    solved: bool = False
+    attempted: bool = False
+    solved_count: int = 0
+    total_submissions: int = 0
+    ac_rate: float = 0.0
+
+
+class ProblemOut(ORM, ProblemBase):
+    id: int
+    created_at: datetime
+    samples: List[TestCaseOut] = []
+
+
+# ---- contests ----
+class ContestProblemItem(BaseModel):
+    id: int
+    problem_id: int
+    code: str
+    title: str
+    points: float
+    order_index: int
+    solved: bool = False
+    attempted: bool = False
+    user_score: float = 0.0
+
+
+class ContestListItem(ORM):
+    id: int
+    code: str
+    title: str
+    start_time: datetime
+    end_time: datetime
+    has_password: bool
+    is_public: bool
+    problem_count: int
+    participant_count: int
+    status: Literal["upcoming", "active", "ended"]
+    is_joined: bool = False
+
+
+class ContestDetail(ORM):
+    id: int
+    code: str
+    title: str
+    description: str
+    start_time: datetime
+    end_time: datetime
+    has_password: bool
+    is_public: bool
+    status: Literal["upcoming", "active", "ended"]
+    is_joined: bool
+    problems: List[ContestProblemItem] = []
+
+
+class ContestCreate(BaseModel):
+    code: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    start_time: datetime
+    end_time: datetime
+    password: Optional[str] = None
+    is_public: bool = True
+
+
+class ContestUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
+    title: Optional[str] = None
+    description: Optional[str] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    password: Optional[str] = None  # None = keep unchanged, "" = remove password
+    is_public: Optional[bool] = None
+
+
+class ContestProblemAdd(BaseModel):
+    problem_id: int
+    points: float = 100.0
+    order_index: int = 0
+
+
+class ContestUnlockRequest(BaseModel):
+    password: str
+
+
+class ContestProblemScore(BaseModel):
+    score: float = 0.0
+    solved: bool = False
+    attempts: int = 0
+    time_minutes: int = 0
+
+
+class ContestStandingsRow(BaseModel):
+    rank: int
+    user_id: int
+    username: str
+    total_score: float
+    total_time: int
+    problem_scores: Dict[str, ContestProblemScore] = {}
+
+
+
+# ---- import helpers ----
+class DirectoryScanRequest(BaseModel):
+    path: str
+
+
+class DirectoryImportRequest(BaseModel):
+    path: str
+    category: Optional[str] = "Chưa phân loại"
+    is_public: Optional[bool] = True
+    default_difficulty: Optional[str] = "medium"
+    default_points: Optional[float] = 100.0
+
+
+class BulkProblemCreateRequest(BaseModel):
+    problems: List[ProblemCreate]
+
+class SubmissionCreate(BaseModel):
+    problem_id: int
+    language: Language
+    source_code: str = Field(max_length=65536)
+    verdict: Verdict
+    execution_time_ms: int = Field(ge=0)
+    passed_tests: int = Field(ge=0)
+    total_tests: int = Field(ge=0)
+    contest_id: Optional[int] = None
+
+
+class SubmissionOut(ORM):
+    id: int
+    user_id: int
+    username: str
+    problem_id: int
+    problem_code: str
+    problem_title: str
+    contest_id: Optional[int] = None
+    language: str
+    verdict: str
+    execution_time_ms: int
+    passed_tests: int
+    total_tests: int
+    created_at: datetime
+
+
+class SubmissionDetail(SubmissionOut):
+    source_code: str
+
+
+class LeaderboardRow(BaseModel):
+    rank: int
+    user_id: int
+    username: str
+    solved: int
+    score: float
+    submissions: int

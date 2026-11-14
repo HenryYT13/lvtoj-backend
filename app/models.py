@@ -1,0 +1,122 @@
+from datetime import datetime
+from typing import List, Optional
+
+from sqlalchemy import String, Text, Integer, Float, Boolean, DateTime, ForeignKey, Index, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from .database import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(128))
+    role: Mapped[str] = mapped_column(String(16), default="student")  # 'student' | 'admin'
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Problem(Base):
+    __tablename__ = "problems"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    statement_md: Mapped[str] = mapped_column(Text, default="")
+    difficulty: Mapped[str] = mapped_column(String(16), default="easy")  # easy | medium | hard
+    tags: Mapped[str] = mapped_column(String(300), default="")  # comma separated
+    category: Mapped[str] = mapped_column(String(64), default="Chưa phân loại")  # Nhóm (DMOJ style)
+    points: Mapped[float] = mapped_column(Float, default=100.0)  # Điểm số
+    is_public: Mapped[bool] = mapped_column(Boolean, default=True)  # Public vs Private (Contest-only)
+    time_limit_ms: Mapped[int] = mapped_column(Integer, default=1000)
+    memory_limit_mb: Mapped[int] = mapped_column(Integer, default=256)
+    io_filename: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    sample_input: Mapped[str] = mapped_column(Text, default="")
+    sample_output: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    test_cases: Mapped[List["TestCase"]] = relationship(
+        back_populates="problem", cascade="all, delete-orphan", order_by="TestCase.order_index"
+    )
+
+
+class TestCase(Base):
+    __tablename__ = "test_cases"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    input_data: Mapped[str] = mapped_column(Text, default="")
+    expected_output: Mapped[str] = mapped_column(Text, default="")
+    is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
+    order_index: Mapped[int] = mapped_column(Integer, default=0)
+
+    problem: Mapped[Problem] = relationship(back_populates="test_cases")
+
+
+class Contest(Base):
+    __tablename__ = "contests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    start_time: Mapped[datetime] = mapped_column(DateTime, index=True)
+    end_time: Mapped[datetime] = mapped_column(DateTime, index=True)
+    password_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)  # Lock bằng mật khẩu
+    is_public: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problems: Mapped[List["ContestProblem"]] = relationship(
+        back_populates="contest", cascade="all, delete-orphan", order_by="ContestProblem.order_index"
+    )
+    participants: Mapped[List["ContestParticipant"]] = relationship(
+        back_populates="contest", cascade="all, delete-orphan"
+    )
+
+
+class ContestProblem(Base):
+    __tablename__ = "contest_problems"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("contests.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    points: Mapped[float] = mapped_column(Float, default=100.0)
+    order_index: Mapped[int] = mapped_column(Integer, default=0)
+
+    contest: Mapped[Contest] = relationship(back_populates="problems")
+    problem: Mapped[Problem] = relationship()
+
+    __table_args__ = (UniqueConstraint("contest_id", "problem_id", name="uq_contest_problem"),)
+
+
+class ContestParticipant(Base):
+    __tablename__ = "contest_participants"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("contests.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    joined_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    contest: Mapped[Contest] = relationship(back_populates="participants")
+    user: Mapped[User] = relationship()
+
+    __table_args__ = (UniqueConstraint("contest_id", "user_id", name="uq_contest_participant"),)
+
+
+class Submission(Base):
+    __tablename__ = "submissions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    contest_id: Mapped[Optional[int]] = mapped_column(ForeignKey("contests.id", ondelete="SET NULL"), nullable=True, index=True)
+    language: Mapped[str] = mapped_column(String(16))  # 'cpp17' | 'python3'
+    source_code: Mapped[str] = mapped_column(Text)
+    verdict: Mapped[str] = mapped_column(String(8))  # AC WA TLE RTE CE
+    execution_time_ms: Mapped[int] = mapped_column(Integer, default=0)
+    passed_tests: Mapped[int] = mapped_column(Integer, default=0)
+    total_tests: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    user: Mapped[User] = relationship()
+    problem: Mapped[Problem] = relationship()
+    contest: Mapped[Optional[Contest]] = relationship()
+
+    __table_args__ = (
+        Index("ix_sub_user_problem_verdict", "user_id", "problem_id", "verdict"),
+        Index("ix_sub_contest_user", "contest_id", "user_id"),
+    )

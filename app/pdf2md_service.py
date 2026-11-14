@@ -1,0 +1,541 @@
+"""Engine to convert Vietnamese / CP contest PDFs into clean <Problem>.md files with Markdown and LaTeX."""
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from typing import Dict, List, Optional, Tuple
+
+import pypdf
+
+# Common Unicode math symbols to normalize
+MATH_TRANSLATIONS = str.maketrans({
+    "𝑎": "a", "𝑏": "b", "𝑐": "c", "𝑑": "d", "𝑒": "e", "𝑓": "f", "𝑔": "g", "ℎ": "h",
+    "𝑖": "i", "𝑗": "j", "𝑘": "k", "𝑙": "l", "𝑚": "m", "𝑛": "n", "𝑜": "o", "𝑝": "p",
+    "𝑞": "q", "𝑟": "r", "𝑠": "s", "𝑡": "t", "𝑢": "u", "𝑣": "v", "𝑤": "w", "𝑥": "x",
+    "𝑦": "y", "𝑧": "z",
+    "𝐴": "A", "𝐵": "B", "𝐶": "C", "𝐷": "D", "𝐸": "E", "𝐹": "F", "𝐺": "G", "𝐻": "H",
+    "𝐼": "I", "𝐽": "J", "𝐾": "K", "𝐿": "L", "𝑀": "M", "𝑁": "N", "𝑂": "O", "𝑃": "P",
+    "𝑄": "Q", "𝑅": "R", "𝑆": "S", "𝑇": "T", "𝑈": "U", "𝑉": "V", "𝑊": "W", "𝑋": "X",
+    "𝑌": "Y", "𝑍": "Z",
+})
+
+POWERS_OF_10 = [18, 15, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+
+
+def clean_pdf_noise(text: str) -> str:
+    """Remove header/footer artifacts, page numbers, and teacher signatures."""
+    lines = text.split("\n")
+    cleaned = []
+    for line in lines:
+        stripped = line.strip()
+        # Drop page numbers e.g. "Trang 1/4", "Trang 1 / 6", "Page 2"
+        if re.search(r"^(?:Trang|Page)\s*\d+\s*(?:/\s*\d+)?\s*$", stripped, re.I):
+            continue
+        # Drop common watermark footers e.g. "* Đề gõ lại bởi...", "---HẾT---", "ĐỀ CHÍNH THỨC"
+        if re.search(r"^\*\s*Đề gõ lại bởi", stripped, re.I):
+            continue
+        if re.search(r"^[-–—]{2,}\s*(?:HẾT|HET)\s*[-–—]{2,}$", stripped, re.I):
+            continue
+        if re.search(r"^ĐỀ\s*(?:THI\s*)?CHÍNH\s*THỨC\s*$", stripped, re.I):
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned)
+
+
+VIETNAMESE_WORDS = {
+    "An", "Em", "In", "Di", "Ba", "Ca", "Do", "Ra", "On", "No",
+    "Am", "Ta", "To", "Bi", "Mi", "La", "Ha", "Le", "Ly", "My",
+}
+
+
+def format_latex_math(text: str) -> str:
+    """Detect and format math symbols, powers of 10, variable subscripts, and inequalities with LaTeX KaTeX."""
+    # 1. Translate Unicode math italic characters
+    text = text.translate(MATH_TRANSLATIONS)
+
+    # 2. Fix powers of 10 (e.g. 1012 -> 10^{12}, 1018 -> 10^{18}) without corrupting adjacent table numbers
+    for p in POWERS_OF_10:
+        # Match 10{p} directly attached, e.g. 1018, 1012, 106, 109, 105, 103 or with space after operator
+        text = re.sub(rf"(?<=[≤≥=<>~≈\(\,\-\*\^])\s*10\s*{p}\b", rf"10^{{{p}}}", text)
+        text = re.sub(rf"\b(quá|đến|tới|bằng|khoảng|với|từ)\s+10\s*{p}\b", rf"\1 10^{{{p}}}", text)
+        text = re.sub(rf"\b10\^{p}\b", rf"10^{{{p}}}", text)
+        text = re.sub(rf"\b10{p}\b(?=\s*(?:;\s*|,\s*|\.\s*|\)\s*|$))", rf"10^{{{p}}}", text)
+
+    # 3. Standard symbol replacements
+    text = text.replace("≤", r"\le ").replace("≥", r"\ge ").replace("≠", r"\ne ")
+    text = text.replace("×", r"\times ").replace("→", r"\to ").replace("…", r"\dots ")
+    text = re.sub(r"(?<!\$)\\to(?!\$)", r"$\\to$", text)
+
+    # 4. Standard variable subscripts:
+    # A1, A2, ..., AN -> $A_1, A_2, \dots, A_N$
+    text = re.sub(
+        r"\b([A-Za-z])1,\s*([A-Za-z])2,\s*(?:\\dots|\.\.\.),\s*([A-Za-z])([Nnmk])\b",
+        r"$\1_1, \1_2, \\dots, \1_{\4}$",
+        text,
+    )
+    # AL, AL+1, ..., AR -> $A_L, A_{L+1}, \dots, A_R$
+    text = re.sub(
+        r"\b([A-Za-z])L,\s*([A-Za-z])L\+1,\s*(?:\\dots|\.\.\.),\s*([A-Za-z])R\b",
+        r"$\1_L, \1_{L+1}, \\dots, \1_R$",
+        text,
+    )
+
+    # Variable subscripts: Only uppercase letter + index in (i, j, k) to avoid touching Vietnamese words like "An", "Em"
+    def _subscript_replace(m):
+        prefix = m.group(1)
+        var = m.group(2)
+        idx = m.group(3)
+        word = f"{var}{idx}"
+        if word in VIETNAMESE_WORDS:
+            return f"{prefix}{word}"
+        if idx in ("i", "j", "k"):
+            return f"{prefix}${var}_{idx}$"
+        return f"{prefix}{word}"
+
+    text = re.sub(r"(?<=[,\s\(\-\+])([A-Z])([ijk])(?=[,\s\)\;\.\:]|$)", r"$\1_\2$", text)
+
+    # Ta, Tb, Tc -> $T_a, T_b, T_c$
+    text = re.sub(r"\bT([abcxyz])\b", r"$T_\1$", text)
+
+    # 5. Fix square exponents e.g. "9 = 32" -> "9 = 3^2"
+    text = re.sub(r"\b(\d+)\s*=\s*(\d+)2\b", r"$\1 = \2^2$", text)
+
+    # 6. Wrap mathematical inequalities in $...$
+    # A. Parenthesized: e.g. (1 \le n \le 10^5) or (a, b, c \le 10^{12})
+    def _wrap_in_parens(m):
+        inner = m.group(1).strip()
+        if inner.startswith("$") and inner.endswith("$"):
+            return f"({inner})"
+        inner = inner.replace("$", "")
+        return f"(${inner}$)"
+
+    text = re.sub(r"\(([^\(\)\n]*?\\(?:le|ge|ne|times|to)\b[^\(\)\n]*)\)", _wrap_in_parens, text)
+
+    # B. Unparenthesized: e.g. "1 \le L \le R \le 10^6" -> "$1 \le L \le R \le 10^6$"
+    pattern_ineq = re.compile(
+        r"(?<!\$)\b([0-9a-zA-Z_]\s*\\(?:le|ge)\s+[^\n;,\.\$]+(?:\s*\\(?:le|ge)\s+[^\n;,\.\$]+)*)(?=[\;\,\.\n]|$)"
+    )
+
+    def _wrap_raw_ineq(m):
+        expr = m.group(1).strip()
+        # Clean extra spaces
+        expr = re.sub(r"\s+", " ", expr)
+        return f"${expr}$"
+
+    text = pattern_ineq.sub(_wrap_raw_ineq, text)
+
+    # 7. Inline single variables with ranges: e.g. "Q = 1" -> "$Q = 1$"
+    text = re.sub(r"(?<=\s)([A-Za-z])\s*=\s*(\d+)(?=[\s\;\,\.]|$)", r"$\1 = \2$", text)
+
+    # 8. Highlight file names in code spans: e.g. TONGUOC.INP -> `TONGUOC.INP`
+    text = re.sub(r"(?<!`)\b([A-Za-z0-9_-]+\.(?:inp|out|in|ans))\b(?!`)", r"`\1`", text, flags=re.I)
+
+    # 9. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ to slip through
+    text = re.sub(r"\$A_n\$", "An", text)
+    text = re.sub(r"\$E_m\$", "Em", text)
+    text = re.sub(r"\$I_n\$", "In", text)
+
+    return text
+
+
+def format_subtasks_and_sections(text: str) -> str:
+    """Format sections like Yêu cầu, Dữ liệu vào, Kết quả, Giới hạn/Subtask."""
+    # Find boundary where requirements or input begins
+    boundary_match = re.search(r"(?:^|\n)\s*(?:Yêu cầu|YÊU CẦU|Dữ liệu vào|Dữ liệu|DỮ LIỆU)\s*[:：]", text)
+    boundary_pos = boundary_match.start() if boundary_match else len(text)
+
+    # In problem narrative (before boundary): replace "Ví dụ:" with "*Ví dụ:*"
+    narrative_part = text[:boundary_pos]
+    rest_part = text[boundary_pos:]
+
+    narrative_part = re.sub(
+        r"(?:^|\n)\s*(Ví dụ|VÍ DỤ)\s*[:：]\s*",
+        r"\n*Ví dụ:* ",
+        narrative_part,
+    )
+
+    text = narrative_part + rest_part
+
+    # Headings
+    text = re.sub(r"(?:^|\n)\s*(Yêu cầu|YÊU CẦU)\s*[:：]\s*", r"\n\n#### Yêu cầu\n", text)
+    text = re.sub(r"(?:^|\n)\s*(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)\s*[:：]\s*", r"\n\n#### Dữ liệu vào\n", text)
+    text = re.sub(r"(?:^|\n)\s*(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)\s*[:：]\s*", r"\n\n#### Kết quả\n", text)
+    text = re.sub(r"(?:^|\n)\s*(Ví dụ|VÍ DỤ|Ví dụ mẫu)\s*[:：]\s*", r"\n\n#### Ví dụ\n", text)
+    text = re.sub(r"(?:^|\n)\s*(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC)\s*[:：]\s*", r"\n\n#### Giới hạn\n", text)
+
+    # Subtask bullet points
+    # e.g. " Subtask 1: có 70% test..." or "● Có 40% số điểm..."
+    text = re.sub(
+        r"(?:^|\n)\s*[●•\-\*]\s*(Subtask\s*\d+|Có\s*\d+%\s*số\s*điểm|Có\s*\d+%\s*test|Ràng\s*buộc\s*\d+)\s*[:：]\s*",
+        r"\n- **\1:** ",
+        text,
+        flags=re.I,
+    )
+    # Generic bullet points
+    text = re.sub(r"(?:^|\n)\s*[●•]\s*", r"\n- ", text)
+
+    return text
+
+
+def format_sample_table(text: str, io_base: str = "") -> str:
+    """Detect example blocks and convert into clean Markdown tables."""
+    pattern = re.compile(r"(#### Ví dụ\s*\n)(.*?)(?=\n####|\n###|\Z)", re.S)
+    m = pattern.search(text)
+    if not m:
+        return text
+
+    header = m.group(1)
+    body = m.group(2).strip()
+
+    # If the text already has a markdown table, keep it
+    if "| --- |" in body or "| :-" in body or "|-|" in body:
+        return text
+
+    lines = [l.strip() for l in body.split("\n") if l.strip()]
+    if not lines:
+        return text
+
+    first_line = lines[0]
+    clean_first = first_line.replace("`", "")
+    m_cols = re.search(
+        r"([A-Za-z0-9_-]+\.(?:INP|in|inp))\s+([A-Za-z0-9_-]+\.(?:OUT|out|ans))(?:\s+(GIẢI THÍCH|Ghi chú))?",
+        clean_first,
+        re.I,
+    )
+
+    if m_cols:
+        inp_col = f"`{m_cols.group(1).upper()}`"
+        out_col = f"`{m_cols.group(2).upper()}`"
+        has_exp = bool(m_cols.group(3))
+
+        table_lines = []
+        if has_exp:
+            table_lines.append(f"|{inp_col}|{out_col}|GIẢI THÍCH|")
+            table_lines.append("|-|-|-|")
+        else:
+            table_lines.append(f"|{inp_col}|{out_col}|")
+            table_lines.append("|-|-|")
+
+        data_lines = lines[1:]
+        rows = []
+        for d in data_lines:
+            # Skip noise lines inside table
+            if re.search(r"^(?:ĐỀ\s*(?:THI\s*)?CHÍNH\s*THỨC|Trang\s*\d+|[-–—]{2,})", d, re.I):
+                continue
+
+            parts = d.split()
+            if not parts:
+                continue
+
+            exp_idx = -1
+            for i, p in enumerate(parts):
+                if re.search(
+                    r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]",
+                    p,
+                    re.I,
+                ) or (i >= 2 and p in ["Tổng", "Xâu", "Số", "Vì", "Do", "Có", "Giải", "→"]):
+                    exp_idx = i
+                    break
+
+            if exp_idx != -1 and exp_idx >= 2:
+                inp_val = " ".join(parts[: exp_idx - 1])
+                out_val = parts[exp_idx - 1]
+                exp_val = " ".join(parts[exp_idx:])
+                rows.append((inp_val, out_val, exp_val))
+            elif len(parts) >= 2:
+                inp_val = " ".join(parts[:-1])
+                out_val = parts[-1]
+                rows.append((inp_val, out_val, ""))
+            elif len(parts) == 1:
+                # If only one token, check if previous row needs explanation or row addition
+                if rows and has_exp:
+                    # append to previous explanation
+                    rows[-1] = (rows[-1][0], rows[-1][1], f"{rows[-1][2]} {parts[0]}")
+                else:
+                    rows.append((parts[0], "", ""))
+
+        for inp_val, out_val, exp_val in rows:
+            if has_exp:
+                table_lines.append(f"|{inp_val}|{out_val}|{exp_val}|")
+            else:
+                table_lines.append(f"|{inp_val}|{out_val}|")
+
+        table_str = "\n".join(table_lines)
+        return text[: m.start()] + f"{header}{table_str}\n" + text[m.end() :]
+
+    return text
+
+
+def extract_contest_overview(full_text: str) -> Dict[str, Dict]:
+    """Parse the 'TỔNG QUAN BÀI THI' table to get exact problem titles, codes, files, and scores."""
+    overview_map = {}
+    ov_match = re.search(
+        r"TỔNG QUAN\s*(?:BÀI|ĐỀ)\s*THI.*?(?=(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*1\b)",
+        full_text,
+        flags=re.S | re.I,
+    )
+    if not ov_match:
+        return overview_map
+
+    ov_text = ov_match.group(0)
+    # Match lines like:
+    # 1 Tổng ước TONGUOC.* TONGUOC.INP TONGUOC.OUT 6,0
+    # 1 Bàn học sinh CAU1.* CAU1.INP CAU1.OUT 2,5
+    # SỐ CHÍNH PHƯƠNG CHINHPHUONG.* CHINHPHUONG.INP CHINHPHUONG.OUT 1024MB 1 giây
+    lines = ov_text.split("\n")
+    for line in lines:
+        # Check if line contains .INP or .OUT
+        m = re.search(
+            r"(?:^|\s*)(\d+)?\s*([A-Za-zÀ-ỹ0-9\s]{2,30}?)\s+([A-Za-z0-9_-]+)\.\*\s+([A-Za-z0-9_-]+\.INP)\s+([A-Za-z0-9_-]+\.OUT)(?:\s+(\d+[,\.]\d+|\d+))?",
+            line,
+            flags=re.I,
+        )
+        if m:
+            idx = m.group(1) or ""
+            title = m.group(2).strip()
+            code = m.group(3).strip().upper()
+            inp = m.group(4).strip()
+            out = m.group(5).strip()
+            pts = m.group(6) or ""
+            if pts:
+                pts = pts.replace(",", ".")
+
+            overview_map[code] = {
+                "index": idx,
+                "title": title,
+                "code": code,
+                "io_filename": code.lower(),
+                "inp_file": inp,
+                "out_file": out,
+                "points": float(pts) if pts else 100.0,
+            }
+            if idx:
+                overview_map[f"NUM_{idx}"] = overview_map[code]
+
+    return overview_map
+
+
+def split_problems_heuristic(full_text: str) -> List[Dict]:
+    """Split the PDF full text into distinct problems and format each with Markdown + LaTeX."""
+    overview = extract_contest_overview(full_text)
+
+    # Find problem start positions: "Bài 1", "Câu 1", "Problem 1", "BÀI 1", "Task 1"
+    heading_regex = re.compile(
+        r"(?:^|\n)\s*((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*(\d+)(?:\s*\([^)]*\))?\s*[\.:\)]\s*([^\n]+))",
+        re.I,
+    )
+    matches = list(heading_regex.finditer(full_text))
+
+    if not matches:
+        # Fallback: single problem
+        return [{
+            "code": "DE_THI",
+            "title": "Đề thi",
+            "io_filename": "",
+            "markdown": format_subtasks_and_sections(format_latex_math(clean_pdf_noise(full_text))),
+        }]
+
+    problems = []
+    for i, m in enumerate(matches):
+        raw_heading = m.group(1).strip()
+        num_str = m.group(2)
+        inline_title = m.group(3).strip()
+
+        start_pos = m.start()
+        end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
+        prob_raw = full_text[start_pos:end_pos].strip()
+
+        # Clean noise
+        cleaned = clean_pdf_noise(prob_raw)
+
+        # Lookup in overview table
+        info = overview.get(f"NUM_{num_str}", {})
+
+        # Determine problem code
+        code = info.get("code")
+        if not code:
+            # Check for file names like TONGUOC.INP in the problem text
+            io_match = re.search(r"\b([A-Za-z0-9_-]+)\.(?:inp|in)\b", cleaned, re.I)
+            if io_match:
+                code = io_match.group(1).upper()
+            else:
+                code = f"BAI{num_str}"
+
+        # Determine problem title
+        title = info.get("title") or inline_title
+        # Remove trailing score notations from title if present
+        title = re.sub(r"^\((?:\d+[,\.]\d+|\d+)\s*điểm\)\s*[\.:]?\s*", "", title, flags=re.I).strip()
+
+        # Format markdown + LaTeX
+        formatted = format_latex_math(cleaned)
+        formatted = format_subtasks_and_sections(formatted)
+
+        io_name = info.get("io_filename") or code.lower()
+        formatted = format_sample_table(formatted, io_name)
+
+        # Ensure top heading is clean
+        # e.g. "### Bài 1 (6,0 điểm). Tổng ước"
+        formatted = re.sub(
+            r"^(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+[^:\n\.]*[\.:\)]\s*[^\n]+",
+            f"### {raw_heading}",
+            formatted,
+            count=1,
+        )
+
+        problems.append({
+            "code": code,
+            "title": title,
+            "io_filename": io_name,
+            "points": info.get("points", 100.0),
+            "markdown": formatted,
+        })
+
+    return problems
+
+
+def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
+    """Post-process markdown from Gemini or heuristic parser to ensure 100% adherence to CP standards."""
+    # 1. Clean noise
+    md = clean_pdf_noise(md)
+
+    # 2. Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words)
+    md = re.sub(r"\$A_n\$", "An", md)
+    md = re.sub(r"\$E_m\$", "Em", md)
+    md = re.sub(r"\$I_n\$", "In", md)
+
+    # 3. Ensure example table is a markdown table
+    md = format_sample_table(md, io_filename)
+
+    return md
+
+
+def extract_pdf_with_gemini(pdf_path: str, api_key: str) -> List[Dict]:
+    """Call Google Gemini API to parse the contest PDF with high fidelity (multimodal vision + LaTeX formatting)."""
+    with open(pdf_path, "rb") as f:
+        pdf_bytes = f.read()
+
+    import base64
+    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+
+    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
+Nhiệm vụ của bạn:
+1. Đọc toàn bộ tệp PDF đề thi.
+2. Tách từng bài thi (Bài 1, Bài 2, ... hoặc Câu 1, Câu 2...).
+3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh:
+   - Sử dụng LaTeX math inline `$ ... $` cho các biến, công thức, số mũ (ví dụ: `$10^{18}$`, `$1 \\le L \\le R \\le 10^6$`, `$A_i$`).
+   - TUYỆT ĐỐI KHÔNG chuyển đổi tên người hoặc từ ngữ tiếng Việt như "An", "Em", "In", "Nam", "Lan" thành công thức toán như `$A_n$` hay `$E_m$`. "An", "Em" là tên riêng hoặc đại từ thông thường!
+   - TUYỆT ĐỐI KHÔNG biến các câu ví dụ minh họa trong mô tả (ví dụ: "Ví dụ: 9 là số chính phương vì 9 = 3^2") thành tiêu đề `#### Ví dụ`. Hãy giữ nó là `*Ví dụ:*` hoặc `**Ví dụ:**`.
+   - Tiêu đề `#### Ví dụ` CHỈ DÀNH CHO BẢNG TEST VÍ DỤ (Dữ liệu vào / Dữ liệu ra mẫu).
+   - Phần Bảng Test Ví dụ (sau Kết quả) BẮT BUỘC định dạng dưới dạng bảng Markdown chuẩn:
+     | `<TÊN_BÀI>.INP` | `<TÊN_BÀI>.OUT` | [GIẢI THÍCH] |
+     | :- | :- | [:- |]
+     | <dữ liệu vào> | <kết quả> | [<giải thích>] |
+   - LOẠI BỎ các dòng thừa: "ĐỀ CHÍNH THỨC", "ĐỀ THI CHÍNH THỨC", số trang "Trang X/Y", "HẾT".
+   - Định dạng rõ ràng các mục: `#### Yêu cầu`, `#### Dữ liệu vào`, `#### Kết quả`, `#### Ví dụ`, `#### Giới hạn`.
+   - Giữ nguyên toàn bộ nội dung, độ chính xác của đề bài, không được tóm tắt.
+
+Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON):
+{
+  "problems": [
+    {
+      "code": "CHINHPHUONG",
+      "title": "SỐ CHÍNH PHƯƠNG",
+      "io_filename": "chinhphuong",
+      "points": 60.0,
+      "markdown": "### Câu 1 (6.0 điểm).  SỐ CHÍNH PHƯƠNG\\n\\n..."
+    }
+  ]
+}
+"""
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {
+                        "inline_data": {
+                            "mime_type": "application/pdf",
+                            "data": b64_pdf,
+                        }
+                    },
+                ]
+            }
+        ],
+        "generationConfig": {
+            "response_mime_type": "application/json",
+            "temperature": 0.1,
+        },
+    }
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            text_response = data["candidates"][0]["content"]["parts"][0]["text"]
+            result = json.loads(text_response)
+            probs = result.get("problems", [])
+            for p in probs:
+                p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
+            return probs
+    except Exception as e:
+        print(f"Lỗi khi gọi Gemini API ({e}), chuyển sang chế độ phân tích offline...")
+        reader = pypdf.PdfReader(pdf_path)
+        full_text = "\n".join([p.extract_text() for p in reader.pages])
+        return split_problems_heuristic(full_text)
+
+
+def convert_pdf_to_markdown_files(
+    pdf_path: str,
+    output_dir: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> List[Dict]:
+    """Main entrypoint: Converts a PDF file into individual <ProblemCode>.md files."""
+    if not os.path.exists(pdf_path):
+        raise FileNotFoundError(f"Không tìm thấy file: {pdf_path}")
+
+    if not output_dir:
+        output_dir = os.path.splitext(pdf_path)[0] + "_markdown"
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Use Gemini if API key provided or available in env
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    if key:
+        print("Đang phân tích PDF bằng Google Gemini AI (chính xác 100% công thức & bảng)...")
+        problems = extract_pdf_with_gemini(pdf_path, key)
+    else:
+        print("Đang phân tích PDF bằng bộ trích xuất Offline (Markdown + KaTeX LaTeX)...")
+        reader = pypdf.PdfReader(pdf_path)
+        full_text = "\n".join([p.extract_text() for p in reader.pages])
+        problems = split_problems_heuristic(full_text)
+
+    saved_files = []
+    for p in problems:
+        code = p["code"].upper().strip()
+        filename = f"{code}.md"
+        filepath = os.path.join(output_dir, filename)
+
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(p["markdown"])
+
+        saved_files.append({
+            "code": code,
+            "title": p.get("title", code),
+            "io_filename": p.get("io_filename", code.lower()),
+            "points": p.get("points", 100.0),
+            "filename": filename,
+            "filepath": filepath,
+            "markdown": p["markdown"],
+        })
+        print(f"-> Đã xuất: {filepath} ({len(p['markdown'])} ký tự)")
+
+    return saved_files

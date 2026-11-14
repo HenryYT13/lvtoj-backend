@@ -1,0 +1,413 @@
+import os
+import random
+import tempfile
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from ..auth import get_current_user, get_optional_user, require_admin
+from ..database import get_db
+from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, TestCase, User
+from ..pdf2md_service import convert_pdf_to_markdown_files
+from ..schemas import (
+    BulkProblemCreateRequest,
+    DirectoryImportRequest,
+    DirectoryScanRequest,
+    ProblemCreate,
+    ProblemListItem,
+    ProblemOut,
+    ProblemUpdate,
+    TestCaseCreate,
+    TestCaseOut,
+)
+from ..themis_importer import import_themis_contest_db, inspect_themis_directory
+
+router = APIRouter(prefix="/api/problems", tags=["problems"])
+
+
+def _get(db: Session, pid: int) -> Problem:
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    return p
+
+
+def _check_access(db: Session, p: Problem, user: Optional[User], contest_id: Optional[int] = None):
+    """If a problem is private, ensure the user is an admin or participating in an active/ended contest containing it."""
+    if p.is_public:
+        return
+    if user and user.role == "admin":
+        return
+
+    if contest_id:
+        c = db.get(Contest, contest_id)
+        if c:
+            now = datetime.utcnow()
+            if now >= c.start_time:
+                # Check if problem is in contest
+                in_contest = db.scalar(
+                    select(ContestProblem).where(
+                        ContestProblem.contest_id == c.id,
+                        ContestProblem.problem_id == p.id,
+                    )
+                )
+                if in_contest:
+                    if not c.password_hash:
+                        return
+                    if user:
+                        is_joined = db.scalar(
+                            select(ContestParticipant).where(
+                                ContestParticipant.contest_id == c.id,
+                                ContestParticipant.user_id == user.id,
+                            )
+                        )
+                        if is_joined:
+                            return
+
+    raise HTTPException(403, "Bài tập này đang ở chế độ riêng tư (chỉ mở trong kỳ thi)")
+
+
+def _to_out(p: Problem) -> ProblemOut:
+    out = ProblemOut.model_validate(p)
+    out.samples = [TestCaseOut.model_validate(t) for t in p.test_cases if t.is_sample]
+    return out
+
+
+def _norm_io(name: Optional[str]) -> Optional[str]:
+    return name.strip() or None if name is not None else None
+
+
+@router.get("", response_model=List[ProblemListItem])
+def list_problems(
+    q: Optional[str] = None,
+    category: Optional[str] = None,
+    tag: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    hide_ac: bool = False,
+    min_points: Optional[float] = None,
+    max_points: Optional[float] = None,
+    include_private: bool = False,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    stmt = select(Problem).order_by(Problem.id)
+
+    # 1. Privacy filter: public only unless admin explicitly requests include_private
+    if not (user and user.role == "admin" and include_private):
+        stmt = stmt.where(Problem.is_public == True)
+
+    # 2. Filters
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Problem.code.ilike(like), Problem.title.ilike(like)))
+    if category and category != "Tất cả":
+        stmt = stmt.where(Problem.category == category)
+    if tag:
+        stmt = stmt.where(Problem.tags.ilike(f"%{tag.strip()}%"))
+    if difficulty and difficulty != "Tất cả":
+        stmt = stmt.where(Problem.difficulty == difficulty)
+    if min_points is not None:
+        stmt = stmt.where(Problem.points >= min_points)
+    if max_points is not None:
+        stmt = stmt.where(Problem.points <= max_points)
+
+    problems = db.scalars(stmt).all()
+
+    # Calculate statistics: AC count, Total submissions, % AC
+    ac_counts = dict(
+        db.execute(
+            select(Submission.problem_id, func.count(func.distinct(Submission.user_id)))
+            .where(Submission.verdict == "AC")
+            .group_by(Submission.problem_id)
+        ).all()
+    )
+
+    total_subs = dict(
+        db.execute(
+            select(Submission.problem_id, func.count(Submission.id)).group_by(Submission.problem_id)
+        ).all()
+    )
+
+    ac_subs = dict(
+        db.execute(
+            select(Submission.problem_id, func.count(Submission.id))
+            .where(Submission.verdict == "AC")
+            .group_by(Submission.problem_id)
+        ).all()
+    )
+
+    solved_set = set()
+    attempted_set = set()
+    if user:
+        user_subs = db.execute(
+            select(Submission.problem_id, Submission.verdict).where(Submission.user_id == user.id)
+        ).all()
+        for pid, v in user_subs:
+            attempted_set.add(pid)
+            if v == "AC":
+                solved_set.add(pid)
+
+    out = []
+    for p in problems:
+        if hide_ac and p.id in solved_set:
+            continue
+
+        tot = total_subs.get(p.id, 0)
+        ac_tot = ac_subs.get(p.id, 0)
+        rate = round((ac_tot / tot * 100.0), 1) if tot > 0 else 0.0
+
+        out.append(
+            ProblemListItem(
+                id=p.id,
+                code=p.code,
+                title=p.title,
+                difficulty=p.difficulty,
+                tags=p.tags or "",
+                category=p.category or "Chưa phân loại",
+                points=p.points if p.points is not None else 100.0,
+                is_public=p.is_public,
+                solved=p.id in solved_set,
+                attempted=(p.id in attempted_set and p.id not in solved_set),
+                solved_count=ac_counts.get(p.id, 0),
+                total_submissions=tot,
+                ac_rate=rate,
+            )
+        )
+
+    return out
+
+
+@router.get("/categories", response_model=List[str])
+def list_categories(db: Session = Depends(get_db)):
+    cats = db.scalars(select(Problem.category).where(Problem.is_public == True).distinct()).all()
+    out = sorted(set(c for c in cats if c))
+    return out
+
+
+@router.get("/tags", response_model=List[str])
+def list_tags(db: Session = Depends(get_db)):
+    tags = set()
+    for t in db.scalars(select(Problem.tags).where(Problem.is_public == True)).all():
+        tags.update(x.strip() for x in (t or "").split(",") if x.strip())
+    return sorted(tags)
+
+
+@router.get("/random")
+def get_random_problem(
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    stmt = select(Problem.id).where(Problem.is_public == True)
+    if user:
+        solved = select(Submission.problem_id).where(
+            Submission.user_id == user.id, Submission.verdict == "AC"
+        )
+        unsolved_ids = db.scalars(stmt.where(Problem.id.not_in(solved))).all()
+        if unsolved_ids:
+            return {"id": random.choice(unsolved_ids)}
+
+    all_ids = db.scalars(stmt).all()
+    if not all_ids:
+        raise HTTPException(404, "No problems available")
+    return {"id": random.choice(all_ids)}
+
+
+@router.get("/{pid}", response_model=ProblemOut)
+def get_problem(
+    pid: int,
+    contest_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    p = _get(db, pid)
+    _check_access(db, p, user, contest_id)
+    return _to_out(p)
+
+
+@router.get("/by-code/{code}", response_model=ProblemOut)
+def get_problem_by_code(
+    code: str,
+    contest_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    p = db.scalar(select(Problem).where(Problem.code == code))
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    _check_access(db, p, user, contest_id)
+    return _to_out(p)
+
+
+@router.get("/{pid}/judge-tests", response_model=List[TestCaseOut])
+def judge_tests(
+    pid: int,
+    contest_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """All test cases needed by the in-browser judge for a full submission (logged-in users only)."""
+    p = _get(db, pid)
+    _check_access(db, p, user, contest_id)
+    return p.test_cases
+
+
+# ---------- admin ----------
+@router.post("", response_model=ProblemOut, status_code=201)
+def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    if db.scalar(select(Problem).where(Problem.code == body.code)):
+        raise HTTPException(400, "Problem code already exists")
+    data = body.model_dump(exclude={"test_cases"})
+    data["io_filename"] = _norm_io(data.get("io_filename"))
+    p = Problem(**data)
+    p.test_cases = [TestCase(**tc.model_dump()) for tc in body.test_cases]
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return _to_out(p)
+
+
+@router.put("/{pid}", response_model=ProblemOut)
+def update_problem(pid: int, body: ProblemUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    data = body.model_dump(exclude_unset=True)
+    if "code" in data and data["code"] != p.code and db.scalar(select(Problem).where(Problem.code == data["code"])):
+        raise HTTPException(400, "Problem code already exists")
+    if "io_filename" in data:
+        data["io_filename"] = _norm_io(data["io_filename"])
+    for k, v in data.items():
+        setattr(p, k, v)
+    db.commit()
+    db.refresh(p)
+    return _to_out(p)
+
+
+@router.delete("/{pid}", status_code=204)
+def delete_problem(pid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    db.delete(_get(db, pid))
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.get("/{pid}/tests", response_model=List[TestCaseOut])
+def list_tests(pid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    return _get(db, pid).test_cases
+
+
+@router.put("/{pid}/tests", response_model=List[TestCaseOut])
+def replace_tests(pid: int, body: List[TestCaseCreate], db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    p.test_cases = [TestCase(**tc.model_dump()) for tc in body]
+    db.commit()
+    db.refresh(p)
+    return p.test_cases
+
+
+@router.post("/{pid}/tests", response_model=TestCaseOut, status_code=201)
+def add_test(pid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    _get(db, pid)
+    tc = TestCase(problem_id=pid, **body.model_dump())
+    db.add(tc)
+    db.commit()
+    return tc
+
+
+@router.put("/{pid}/tests/{tid}", response_model=TestCaseOut)
+def update_test(pid: int, tid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    tc = db.get(TestCase, tid)
+    if not tc or tc.problem_id != pid:
+        raise HTTPException(404, "Test case not found")
+    for k, v in body.model_dump().items():
+        setattr(tc, k, v)
+    db.commit()
+    return tc
+
+
+@router.delete("/{pid}/tests/{tid}", status_code=204)
+def delete_test(pid: int, tid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    tc = db.get(TestCase, tid)
+    if not tc or tc.problem_id != pid:
+        raise HTTPException(404, "Test case not found")
+    db.delete(tc)
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/themis/scan")
+def scan_themis_dir(body: DirectoryScanRequest, _: User = Depends(require_admin)):
+    try:
+        return inspect_themis_directory(body.path)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/themis/import")
+def import_themis_dir(body: DirectoryImportRequest, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    try:
+        return import_themis_contest_db(
+            db=db,
+            directory_path=body.path,
+            category=body.category or "Chưa phân loại",
+            is_public=bool(body.is_public),
+            default_difficulty=body.default_difficulty or "medium",
+            default_points=body.default_points or 100.0,
+        )
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/bulk-create", status_code=201)
+def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    results = []
+    for item in body.problems:
+        p = db.scalar(select(Problem).where(Problem.code == item.code))
+        data = item.model_dump(exclude={"test_cases"})
+        data["io_filename"] = _norm_io(data.get("io_filename"))
+
+        if not p:
+            p = Problem(**data)
+            db.add(p)
+            db.flush()
+        else:
+            for k, v in data.items():
+                setattr(p, k, v)
+
+        p.test_cases = [TestCase(problem_id=p.id, **tc.model_dump()) for tc in item.test_cases]
+        db.commit()
+        results.append({"id": p.id, "code": p.code, "title": p.title, "test_count": len(p.test_cases)})
+    return results
+
+
+@router.post("/pdf2md")
+async def extract_pdf_markdown(
+    file: UploadFile = File(...),
+    api_key: Optional[str] = Form(None),
+    _: User = Depends(require_admin),
+):
+    """Extract and split a contest PDF into individual Markdown problems."""
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(400, "Vui lòng chọn tệp tin định dạng PDF")
+
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        content = await file.read()
+        tmp.write(content)
+        tmp_path = tmp.name
+
+    try:
+        results = convert_pdf_to_markdown_files(
+            pdf_path=tmp_path,
+            api_key=api_key or None,
+        )
+        return {
+            "filename": file.filename,
+            "count": len(results),
+            "problems": results,
+        }
+    except Exception as e:
+        raise HTTPException(500, f"Lỗi khi trích xuất PDF: {str(e)}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
