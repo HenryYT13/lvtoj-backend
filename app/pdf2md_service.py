@@ -707,12 +707,11 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
     models_to_try = [
         configured_model,
         "openai/gpt-oss-120b",
-        "qwen/qwen3.8-27b",
         "openai/gpt-oss-20b",
     ]
     candidates = []
     for m in models_to_try:
-        if m and m not in candidates:
+        if m and "qwen" not in m.lower() and m not in candidates:
             candidates.append(m)
 
     last_error = "Không có kết quả từ các model"
@@ -726,13 +725,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 }
             ],
             "temperature": 0.1,
+            "max_tokens": 16384,
         }
         if "gpt-oss" in model_name:
             payload["reasoning_effort"] = "low"
-            if model_name != "openai/gpt-oss-20b":
-                payload["max_tokens"] = 16384
-        else:
-            payload["max_tokens"] = 16384
 
         req = urllib.request.Request(
             url,
@@ -814,6 +810,9 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
             except Exception:
                 pass
             print(f"Lỗi khi gọi Groq model {model_name} (HTTP {e.code}): {error_body or e.reason}, thử model tiếp theo...")
+            if e.code == 429:
+                import time
+                time.sleep(3.0)
             last_error = f"Model {model_name} (HTTP {e.code}): {error_body or e.reason}"
             continue
         except Exception as e:

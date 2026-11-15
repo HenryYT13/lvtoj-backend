@@ -86,15 +86,16 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo định dạng 
     models_to_try = [
         configured_model,
         "openai/gpt-oss-120b",
-        "qwen/qwen3.8-27b",
         "openai/gpt-oss-20b",
     ]
     candidates = []
     for m in models_to_try:
-        if m and m not in candidates:
+        if m and "qwen" not in m.lower() and m not in candidates:
             candidates.append(m)
 
     last_error = "Không có phản hồi từ các model Groq"
+    rate_limited_count = 0
+
     for model_name in candidates:
         payload = {
             "model": model_name,
@@ -105,13 +106,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo định dạng 
                 }
             ],
             "temperature": 0.2,
+            "max_tokens": 16384,
         }
         if "gpt-oss" in model_name:
             payload["reasoning_effort"] = "low"
-            if model_name != "openai/gpt-oss-20b":
-                payload["max_tokens"] = 16384
-        else:
-            payload["max_tokens"] = 16384
 
         req = urllib.request.Request(
             url,
@@ -123,89 +121,105 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo định dạng 
             },
         )
 
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                choice = data["choices"][0]
-                text_response = choice.get("message", {}).get("content") or ""
-                if not text_response.strip() and choice.get("message", {}).get("reasoning"):
-                    text_response = choice["message"]["reasoning"]
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    choice = data["choices"][0]
+                    text_response = choice.get("message", {}).get("content") or ""
+                    if not text_response.strip() and choice.get("message", {}).get("reasoning"):
+                        text_response = choice["message"]["reasoning"]
 
-                cleaned = text_response.strip()
-                if not cleaned:
-                    continue
+                    cleaned = text_response.strip()
+                    if not cleaned:
+                        break
 
-                if cleaned.startswith("```"):
-                    lines = cleaned.splitlines()
-                    if lines and lines[0].startswith("```"):
-                        lines = lines[1:]
-                    if lines and lines[-1].startswith("```"):
-                        lines = lines[:-1]
-                    cleaned = "\n".join(lines).strip()
+                    if cleaned.startswith("```"):
+                        lines = cleaned.splitlines()
+                        if lines and lines[0].startswith("```"):
+                            lines = lines[1:]
+                        if lines and lines[-1].startswith("```"):
+                            lines = lines[:-1]
+                        cleaned = "\n".join(lines).strip()
 
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end != -1 and end > start:
-                    cleaned = cleaned[start : end + 1]
+                    start = cleaned.find("{")
+                    end = cleaned.rfind("}")
+                    if start != -1 and end != -1 and end > start:
+                        cleaned = cleaned[start : end + 1]
 
-                result = None
+                    result = None
+                    try:
+                        result = json.loads(cleaned)
+                    except Exception:
+                        pass
+
+                    if result is None:
+                        # Repair unescaped backslashes
+                        repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                        try:
+                            result = json.loads(repaired)
+                        except Exception:
+                            pass
+
+                    if result is None:
+                        repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
+                        try:
+                            result = json.loads(repaired2)
+                        except Exception:
+                            pass
+
+                    if not result:
+                        break
+
+                    if isinstance(result, dict):
+                        raw_tests = result.get("tests", [])
+                    elif isinstance(result, list):
+                        raw_tests = result
+                    else:
+                        raw_tests = []
+
+                    if raw_tests:
+                        parsed_tests = []
+                        for t in raw_tests:
+                            inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
+                            out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
+                            parsed_tests.append({
+                                "input_data": inp,
+                                "expected_output": out,
+                                "is_sample": bool(t.get("is_sample", False)),
+                                "note": str(t.get("note", "")).strip(),
+                            })
+
+                        # Ensure at least first test is marked sample if none are
+                        if parsed_tests and not any(t["is_sample"] for t in parsed_tests):
+                            parsed_tests[0]["is_sample"] = True
+
+                        return parsed_tests
+            except urllib.error.HTTPError as e:
+                error_body = ""
                 try:
-                    result = json.loads(cleaned)
+                    error_body = e.read().decode("utf-8", errors="replace")
                 except Exception:
                     pass
 
-                if result is None:
-                    # Repair unescaped backslashes
-                    repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
-                    try:
-                        result = json.loads(repaired)
-                    except Exception:
-                        pass
-
-                if result is None:
-                    repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
-                    try:
-                        result = json.loads(repaired2)
-                    except Exception:
-                        pass
-
-                if not result:
-                    continue
-
-                if isinstance(result, dict):
-                    raw_tests = result.get("tests", [])
-                elif isinstance(result, list):
-                    raw_tests = result
+                if e.code == 429:
+                    rate_limited_count += 1
+                    if attempt == 0:
+                        import time
+                        time.sleep(3.0)
+                        continue
+                    last_error = f"Model {model_name} bị giới hạn tốc độ (Rate Limit 429)."
                 else:
-                    raw_tests = []
+                    last_error = f"Model {model_name} (HTTP {e.code}): {error_body or e.reason}"
+                    break
+            except Exception as e:
+                last_error = f"Model {model_name}: {str(e)}"
+                break
 
-                if raw_tests:
-                    parsed_tests = []
-                    for t in raw_tests:
-                        inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
-                        out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
-                        parsed_tests.append({
-                            "input_data": inp,
-                            "expected_output": out,
-                            "is_sample": bool(t.get("is_sample", False)),
-                            "note": str(t.get("note", "")).strip(),
-                        })
-
-                    # Ensure at least first test is marked sample if none are
-                    if parsed_tests and not any(t["is_sample"] for t in parsed_tests):
-                        parsed_tests[0]["is_sample"] = True
-
-                    return parsed_tests
-        except urllib.error.HTTPError as e:
-            error_body = ""
-            try:
-                error_body = e.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            last_error = f"Model {model_name} (HTTP {e.code}): {error_body or e.reason}"
-            continue
-        except Exception as e:
-            last_error = f"Model {model_name}: {str(e)}"
-            continue
+    if rate_limited_count > 0:
+        raise RuntimeError(
+            "Groq API đang tạm thời chạm giới hạn tốc độ (Rate Limit: 8.000 tokens/phút). "
+            "Do vừa thực hiện tách đề PDF hoặc vừa tạo test trước đó, vui lòng đợi khoảng 10-15 giây rồi bấm 'Bắt đầu sinh test' lại nhé!"
+        )
 
     raise RuntimeError(f"Lỗi khi sinh test bằng AI: {last_error}")
