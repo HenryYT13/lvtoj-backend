@@ -345,22 +345,34 @@ def create_exam(
     admin: User = Depends(require_admin),
 ):
     code = data.code.strip()
-    if db.scalar(select(Exam).where(Exam.code == code)):
-        raise HTTPException(status_code=400, detail=f"Mã đề thi '{code}' đã tồn tại.")
-
-    exam = Exam(
-        code=code,
-        title=data.title.strip(),
-        category=data.category.strip(),
-        scope=data.scope.strip(),
-        organizer=data.organizer.strip(),
-        year=data.year,
-        exam_date=data.exam_date.strip() if data.exam_date else None,
-        description=data.description or "",
-        is_public=data.is_public,
-    )
-    db.add(exam)
-    db.flush()
+    exam = db.scalar(select(Exam).where(Exam.code == code))
+    if not exam:
+        exam = Exam(
+            code=code,
+            title=data.title.strip(),
+            category=data.category.strip(),
+            scope=data.scope.strip(),
+            organizer=data.organizer.strip(),
+            year=data.year,
+            exam_date=data.exam_date.strip() if data.exam_date else None,
+            description=data.description or "",
+            is_public=data.is_public,
+        )
+        db.add(exam)
+        db.flush()
+    else:
+        exam.title = data.title.strip()
+        exam.category = data.category.strip()
+        exam.scope = data.scope.strip()
+        exam.organizer = data.organizer.strip()
+        exam.year = data.year
+        if data.exam_date is not None:
+            exam.exam_date = data.exam_date.strip() if data.exam_date else None
+        if data.description is not None:
+            exam.description = data.description or ""
+        exam.is_public = data.is_public
+        # Clear existing problems to refresh linkage
+        db.query(ExamProblem).filter(ExamProblem.exam_id == exam.id).delete()
 
     for idx, p_in in enumerate(data.problems):
         prob = db.get(Problem, p_in.problem_id)

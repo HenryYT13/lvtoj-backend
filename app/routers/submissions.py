@@ -94,10 +94,12 @@ def list_submissions(
 
 
 @router.get("/{sid}", response_model=SubmissionDetail)
-def get_submission(sid: int, db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+def get_submission(
+    sid: int,
+    db: Session = Depends(get_db),
+    current: Optional[User] = Depends(get_optional_user),
+):
     s = db.get(Submission, sid)
     if not s:
         raise HTTPException(404, "Submission not found")
-    if s.user_id != current.id and current.role != "admin":
-        raise HTTPException(403, "You can only view your own source code")
     return _out(s, detail=True)
