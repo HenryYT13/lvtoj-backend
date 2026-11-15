@@ -394,9 +394,12 @@ def extract_exam_info_heuristic(full_text: str) -> Dict:
     year = 2026
     m_year = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", header)
     if m_year:
-        # e.g. 2026 - 2027 -> 2026, or 2025 - 2026 -> 2026
         y1, y2 = int(m_year.group(1)), int(m_year.group(2))
-        year = y2 if y2 - y1 == 1 and y2 <= 2030 else y1
+        # Kỳ thi TS10 tổ chức vào mùa hè năm y1 (VD: năm học 2026-2027 -> thi 2026)
+        if any(k in header_lower for k in ["tuyển sinh", "vào lớp 10", "ts10"]):
+            year = y1
+        else:
+            year = y2 if y2 - y1 == 1 and y2 <= 2030 else y1
     else:
         m_single = re.search(r"năm\s*(?:học\s*)?(20\d\d)", header, re.I)
         if m_single:
