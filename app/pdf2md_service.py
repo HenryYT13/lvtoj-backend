@@ -396,7 +396,7 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
 
 
 def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
-    """Post-process markdown from Gemini or heuristic parser to ensure 100% adherence to CP standards."""
+    """Post-process markdown from Groq or the heuristic parser to follow CP standards."""
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
@@ -411,13 +411,15 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     return md
 
 
-def extract_pdf_with_gemini(pdf_path: str, api_key: str) -> List[Dict]:
-    """Call Google Gemini API to parse the contest PDF with high fidelity (multimodal vision + LaTeX formatting)."""
+def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
+    """Call Groq's OpenAI-compatible API to parse extracted contest PDF text."""
     with open(pdf_path, "rb") as f:
         pdf_bytes = f.read()
 
-    import base64
-    b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
+    reader = pypdf.PdfReader(pdf_path)
+    full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    if not full_text.strip():
+        raise ValueError("Không trích xuất được văn bản từ PDF; Groq không nhận PDF scan chưa OCR")
 
     prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
 Nhiệm vụ của bạn:
@@ -450,46 +452,36 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
 }
 """
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = "https://api.groq.com/openai/v1/chat/completions"
     payload = {
-        "contents": [
+        "model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        "messages": [
             {
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": "application/pdf",
-                            "data": b64_pdf,
-                        }
-                    },
-                ]
+                "role": "user",
+                "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
             }
         ],
-        "generationConfig": {
-            "response_mime_type": "application/json",
-            "temperature": 0.1,
-        },
+        "response_format": {"type": "json_object"},
+        "temperature": 0.1,
     }
 
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
     )
 
     try:
         with urllib.request.urlopen(req, timeout=90) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            text_response = data["candidates"][0]["content"]["parts"][0]["text"]
+            text_response = data["choices"][0]["message"]["content"]
             result = json.loads(text_response)
             probs = result.get("problems", [])
             for p in probs:
                 p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
             return probs
     except Exception as e:
-        print(f"Lỗi khi gọi Gemini API ({e}), chuyển sang chế độ phân tích offline...")
-        reader = pypdf.PdfReader(pdf_path)
-        full_text = "\n".join([p.extract_text() for p in reader.pages])
+        print(f"Lỗi khi gọi Groq API ({e}), chuyển sang chế độ phân tích offline...")
         return split_problems_heuristic(full_text)
 
 
@@ -507,11 +499,11 @@ def convert_pdf_to_markdown_files(
 
     os.makedirs(output_dir, exist_ok=True)
 
-    # Use Gemini if API key provided or available in env
-    key = api_key or os.getenv("GEMINI_API_KEY")
+    # Use Groq if an API key is provided or available in the environment.
+    key = api_key or os.getenv("GROQ_API_KEY")
     if key:
-        print("Đang phân tích PDF bằng Google Gemini AI (chính xác 100% công thức & bảng)...")
-        problems = extract_pdf_with_gemini(pdf_path, key)
+        print("Đang phân tích PDF bằng Groq AI...")
+        problems = extract_pdf_with_groq(pdf_path, key)
     else:
         print("Đang phân tích PDF bằng bộ trích xuất Offline (Markdown + KaTeX LaTeX)...")
         reader = pypdf.PdfReader(pdf_path)
