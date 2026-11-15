@@ -414,13 +414,24 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = clean_pdf_noise(md)
 
     # 2. Normalize common spaced subscripts emitted by PDF extraction / LLMs.
-    md = re.sub(
-        r"(?i)\ba\s*1\s*,\s*a\s*2\s*,\s*(?:\\dots|\.\.\.)\s*,\s*a\s*n\b",
-        r"$a_1, a_2, \\dots, a_n$",
+    sequence_pattern = re.compile(
+        r"(?i)(?P<lead>\s*)\$?\s*a\s*1\s*\$?\s*,\s*\$?\s*a\s*2\s*\$?\s*,\s*(?:\\dots|\.\.\.)\s*,\s*\$?\s*a\s*n\s*\$?(?P<trail>\s*)"
+    )
+    sequences = []
+    md = sequence_pattern.sub(
+        lambda m: (
+            sequences.append(m.group("lead") + r"$a_1, a_2, \dots, a_n$" + m.group("trail"))
+            or f"__ARRAY_SEQUENCE_{len(sequences)-1}__"
+        ),
         md,
     )
-    md = re.sub(r"(?i)(?<![\w$])a\s+n(?![\w$])", r"$a_n$", md)
-    md = re.sub(r"(?i)(?<![\w$])a\s+(\d+)(?![\w$])", r"$a_\1$", md)
+    # Fix isolated forms both inside and outside existing math delimiters, e.g. "$a 1$".
+    md = re.sub(r"(?i)\ba\s+n\b", r"a_n", md)
+    md = re.sub(r"(?i)\ba\s+(\d+)\b", r"a_\1", md)
+    md = re.sub(r"(?<![$\\w])a_(n|\d+)(?![$\\w])", r"$a_\1$", md)
+    md = re.sub(r"(\$a_\d+\$)(?=\S)", r"\1 ", md)
+    for index, sequence in enumerate(sequences):
+        md = md.replace(f"__ARRAY_SEQUENCE_{index}__", sequence)
 
     # Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
