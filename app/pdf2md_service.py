@@ -74,6 +74,24 @@ def clean_pdf_noise(text: str) -> str:
     return "\n".join(cleaned)
 
 
+def normalize_pdf_text(text: str) -> str:
+    """Clean PDF noise and unglue math variables concatenated to words during glyph extraction."""
+    text = clean_pdf_noise(text)
+    # Fix glued words common in Vietnamese CP exam PDFs
+    text = re.sub(r"(dãy)\s*([a-zA-Z])\s*(gồm)\s*([nmkNMKhH])\s*(số)", r"\1 \2 \3 \4 \5", text)
+    text = re.sub(r"([A-Za-zÀ-ỹ])(\()", r"\1 \2", text)
+    text = re.sub(r"(\))([A-Za-zÀ-ỹ])", r"\1 \2", text)
+    text = re.sub(r"(dãy)([a-zA-Z])\b", r"\1 \2", text)
+    text = re.sub(r"(gồm)([nmkNMKhH])\s*(số)", r"\1 \2 \3", text)
+    text = re.sub(r"(Chứa|chứa)([nmkNMKhH])\s*(số)", r"\1 \2 \3", text)
+    text = re.sub(r"(dương)([a-zA-Z])\s*1\b", r"\1 \2 1", text)
+    text = re.sub(r"(tổng)\s*([a-zA-Z])\s*([ijk])?", r"\1 \2 \3", text)
+    text = re.sub(r"([a-zA-Z])(chia\b)", r"\1 \2", text)
+    text = re.sub(r"([a-zA-Z0-9])(\+)", r"\1 \2", text)
+    text = re.sub(r"(\+)([a-zA-Z0-9])", r"\1 \2", text)
+    return text
+
+
 VIETNAMESE_WORDS = {
     "An", "Em", "In", "Di", "Ba", "Ca", "Do", "Ra", "On", "No",
     "Am", "Ta", "To", "Bi", "Mi", "La", "Ha", "Le", "Ly", "My",
@@ -456,50 +474,82 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 3. Remove duplicate "Ví dụ:" right below "#### Ví dụ"
     md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
 
-    # 4. Normalize common spaced subscripts emitted by PDF extraction / LLMs.
+    # 4. Normalize common spaced subscripts emitted by PDF extraction / LLMs (e.g. a 1, a2, ..., an or unicode ellipsis).
     sequence_pattern = re.compile(
-        r"(?i)(?P<lead>\s*)\$?\s*a_?\s*1\s*\$?\s*,\s*\$?\s*a_?\s*2\s*\$?\s*,\s*(?:\\dots|\.\.\.)\s*,\s*\$?\s*a_?\s*n\s*\$?(?P<trail>\s*)"
+        r"(?i)(?P<lead>[\s\(]*)\$?\s*([a-zA-Z])_?\s*1\s*\$?\s*,\s*\$?\s*(?:\2)_?\s*2\s*\$?\s*,\s*(?:\\dots|…|(?:\.\s*){3,})\s*,\s*\$?\s*(?:\2)_?\s*([nmkNMKL-Z])\s*\$?(?P<trail>[\s\)\.\,]*)"
     )
-    md = sequence_pattern.sub(
-        lambda m: m.group("lead") + r"$a_1, a_2, \dots, a_n$" + m.group("trail"),
-        md,
-    )
-    # Ensure space before open paren if sequence is followed by (
-    md = re.sub(r"(\$a_1, a_2, \\dots, a_n\$)(\()", r"\1 \2", md)
+    def _replace_seq(m):
+        lead = m.group("lead")
+        var = m.group(2).lower()
+        idx = m.group(3).lower()
+        trail = m.group("trail")
+        if trail.startswith("("):
+            trail = " " + trail
+        return f"{lead}${var}_1, {var}_2, \\dots, {var}_{idx}${trail}"
 
-    # 5. Fix parenthesized math expressions like (1 < n \le 10^6) or (1 \le a_i \le 10^6, 1 \le i \le n)
-    def _wrap_parens(m):
+    md = sequence_pattern.sub(_replace_seq, md)
+
+    # 5. Normalize parens math expressions like (1 < n \le 10^6) or (1 \le a_i \le 10^6, 1 \le i \le n)
+    # Ensure space between math and open paren: e.g. $a_n$( -> $a_n$ (
+    md = re.sub(r"(?<=[a-zA-Z0-9_\}])\$\(", "$ (", md)
+    # Strip accidental $ wrapping around parens: $(1 \le n \le 10^6)$ or $($...$)$
+    md = re.sub(r"(?:^|(?<=\s))\$\(([^\$\n]*?)\)\$", r"(\1)", md)
+    md = re.sub(r"(?:^|(?<=\s))\$\(\$*([^\$\n]*?)\$*\)\$", r"(\1)", md)
+
+    def _clean_parens(m):
         inner = m.group(1).replace("$", "").strip()
         return f"(${inner}$)"
 
-    md = re.sub(r"\(([^\(\)\n]*?\\(?:le|ge|ne|times|to)\b[^\(\)\n]*)\)", _wrap_parens, md)
+    md = re.sub(r"\(([^\(\)\n]*?\\(?:le|ge|ne|times|to)\b[^\(\)\n]*?)\)", _clean_parens, md)
 
-    # 6. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$
-    def _wrap_raw_ineq(m):
+    # 6. Wrap math comparison chains like 1 <= i < j <= n
+    def _wrap_ineq_chain(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
-            return m.group(0)  # already inside math mode
-        return f"${m.group(0)}$"
+            return m.group(0)
+        s = m.group(0).replace("<=", r"\le ").replace(">=", r"\ge ")
+        return f"${s}$"
 
-    md = re.sub(
-        r"\b((?:10\^\{\d+\}|10\^\d+|\d+|\w+)\s*(?:<|<=|>|>=|\\le|\\ge)\s*[^\n,;\.]*?\\(?:le|ge)[^\n,;\.]*)",
-        _wrap_raw_ineq,
-        md,
+    pattern_chain = re.compile(
+        r"(?<!\$)\b(\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<=|<|\\le)\s*([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<=|<|\\le)\s*([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])(?:\s*(?:<=|<|\\le)\s*(\d+|[a-zA-Z]))*(?!\$)"
     )
+    md = pattern_chain.sub(_wrap_ineq_chain, md)
 
-    # 7. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
-    md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
-
-    # 8. Fix math expressions and inequalities
-    def _wrap_expr(m):
+    # 7. Arithmetic between subscript variables: e.g. a_i + a_j -> $a_i + a_j$
+    def _wrap_arith(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
             return m.group(0)
         return f"${m.group(0)}$"
 
-    md = re.sub(r"\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)", _wrap_expr, md)
+    md = re.sub(r"\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)", _wrap_arith, md)
 
-    # 9. Single variables in common phrases
+    # 8. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$ (e.g. 10^3 < n \le 10^6)
+    def _wrap_raw_ineq(m):
+        prefix = md[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        s = m.group(0).strip()
+        return f"${s}$"
+
+    pattern_raw_ineq = re.compile(
+        r"(?<!\$)\b((?:10\^\{\d+\}|10\^\d+|\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<|<=|>|>=|\\le|\\ge)\s*[^\n,;\.\$]*?\\(?:le|ge)[^\n,;\.\$]*)"
+    )
+    md = pattern_raw_ineq.sub(_wrap_raw_ineq, md)
+
+    # 9. Subscript variables outside math mode (e.g. a_i, a_j, w_i)
+    def _wrap_subscript_var(m):
+        prefix = md[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        return f"${m.group(0)}$"
+
+    md = re.sub(r"\b([a-zA-Z])_([ijkmn])\b", _wrap_subscript_var, md)
+
+    # 10. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
+    md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
+
+    # 11. Single variables in common Vietnamese CP phrases
     md = re.sub(r"(?i)\bchứa\s+(số\s+nguyên\s+dương\s+)?n\b", r"chứa \1$n$", md)
     md = re.sub(r"(?i)\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
     md = re.sub(r"(?i)\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
@@ -508,16 +558,24 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"(?i)\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
     md = re.sub(r"\bchỉ\s+số\s+\(i,\s*j\)", r"chỉ số $(i, j)$", md)
 
-    # 10. Convert <= and >= to \le and \ge inside math mode
+    # 12. Convert <= and >= to \le and \ge inside math mode
     md = re.sub(r"(\$[^$\n]*?)(?:<=)(\s*[^$\n]*?\$)", r"\1\\le \2", md)
     md = re.sub(r"(\$[^$\n]*?)(?:>=)(\s*[^$\n]*?\$)", r"\1\\ge \2", md)
 
-    # Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
+    # 13. Clean double dollars inside single lines
+    lines = []
+    for line in md.split("\n"):
+        if not line.strip().startswith("$$") and not line.strip().endswith("$$"):
+            line = re.sub(r"\${2,}", "$", line)
+        lines.append(line)
+    md = "\n".join(lines)
+
+    # 14. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
 
-    # 11. Ensure example table is a markdown table
+    # 15. Ensure example table is a markdown table
     md = format_sample_table(md, io_filename)
 
     return md
@@ -530,8 +588,8 @@ def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
     if not full_text.strip():
         raise ValueError("Không trích xuất được văn bản từ PDF; Groq không nhận PDF scan chưa OCR")
 
-    # Clean headers, footers and page numbers across pages so subtasks/tables don't break
-    full_text = clean_pdf_noise(full_text)
+    # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
+    full_text = normalize_pdf_text(full_text)
 
     prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
 Nhiệm vụ của bạn:
@@ -541,6 +599,7 @@ Nhiệm vụ của bạn:
 
 QUY TẮC 1 - GIỮ NGUYÊN 100% VĂN BẢN GỐC, TUYỆT ĐỐI KHÔNG TÓM TẮT:
 - Giữ nguyên 100% từng câu chữ, toàn bộ mô tả, câu chuyện mở đầu của đề bài (ví dụ: 'Tài là học sinh giỏi toán và ham học hỏi...'). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay tự ý viết lại lời dẫn.
+- BẮT BUỘC đặt toàn bộ phần dẫn truyện / bối cảnh này ngay dưới tiêu đề `### [Tiêu đề gốc]`, TRƯỚC tiêu đề `#### Yêu cầu`. TUYỆT ĐỐI KHÔNG ĐƯỢC BỎ QUA câu chuyện dẫn nhập hoặc nhập nó vào Yêu cầu.
 - Giữ nguyên toàn bộ các mục: Lời dẫn, Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Ràng buộc / Giới hạn / Subtask.
 
 QUY TẮC 2 - CÔNG THỨC TOÁN LATEX KATEX CHUẨN XÁC:
