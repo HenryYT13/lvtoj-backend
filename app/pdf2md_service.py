@@ -489,6 +489,10 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
     }
   ]
 }
+
+LƯU Ý QUAN TRỌNG:
+- Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema trên. Tuyệt đối không thêm lời dẫn, giải thích hay markdown code blocks ngoài JSON.
+- Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\frac, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
     url = "https://api.groq.com/openai/v1/chat/completions"
@@ -500,8 +504,8 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
                 "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
             }
         ],
-        "response_format": {"type": "json_object"},
         "temperature": 0.1,
+        "max_tokens": 8192,
     }
 
     req = urllib.request.Request(
@@ -515,7 +519,7 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             choice = data["choices"][0]
             text_response = choice.get("message", {}).get("content") or ""
@@ -529,15 +533,32 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
                     lines = lines[:-1]
                 cleaned = "\n".join(lines).strip()
 
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                cleaned = cleaned[start : end + 1]
+
+            result = None
             try:
                 result = json.loads(cleaned)
             except Exception:
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end != -1 and end > start:
-                    result = json.loads(cleaned[start : end + 1])
-                else:
-                    raise ValueError(f"Groq API không trả về đúng định dạng JSON: {cleaned[:300]}")
+                pass
+
+            if result is None:
+                # Repair unescaped LaTeX backslashes before letters (e.g. \le, \ge, \frac, \times)
+                repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                try:
+                    result = json.loads(repaired)
+                except Exception:
+                    pass
+
+            if result is None:
+                # Repair all backslashes that are not followed by valid JSON escape chars
+                repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
+                try:
+                    result = json.loads(repaired2)
+                except Exception as ex:
+                    raise ValueError(f"Groq API không trả về đúng định dạng JSON: {cleaned[:300]}") from ex
 
             if isinstance(result, dict):
                 probs = result.get("problems", [])
