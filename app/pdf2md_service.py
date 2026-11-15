@@ -566,20 +566,51 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = md.translate(MATH_TRANSLATIONS)
     md = md.replace("≤", r"\le ").replace("≥", r"\ge ").replace("≠", r"\ne ").replace("×", r"\times ").replace("…", r"\dots ")
 
-    # 3. Fix literal \n or \\n inside markdown table cells
-    table_lines = []
-    for line in md.split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("|") and stripped.endswith("|"):
-            line = re.sub(r"(?<!\\)\\n", "<br>", line)
-            line = line.replace(r"\n", "<br>")
-        table_lines.append(line)
-    md = "\n".join(table_lines)
+    # 3. Resolve target I/O filename
+    target_io = (io_filename or "").strip().upper()
+    if not target_io:
+        m_slug = re.search(r"\b([A-Za-z0-9_-]+)\.(?:INP|inp)\b", md)
+        if m_slug:
+            target_io = m_slug.group(1).upper()
 
-    # 4. Remove duplicate "Ví dụ:" right below "#### Ví dụ"
+    # 4. Clean any leftover placeholder <TÊN_BÀI>.INP, `[MÃ_BÀI]`.INP, `<TÊN_BÀI>`.INP etc.
+    if target_io:
+        md = re.sub(
+            r"[`<\[]+\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME|PROBLEM_CODE|MÃ_FILE|TEN_INPUT|TEN_OUTPUT)\s*[`>\]]*\s*\.\s*(INP|inp)`?",
+            f"`{target_io}.INP`",
+            md,
+            flags=re.I,
+        )
+        md = re.sub(
+            r"[`<\[]+\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME|PROBLEM_CODE|MÃ_FILE|TEN_INPUT|TEN_OUTPUT)\s*[`>\]]*\s*\.\s*(OUT|out|ans)`?",
+            f"`{target_io}.OUT`",
+            md,
+            flags=re.I,
+        )
+        md = re.sub(r"<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI)\s*>", target_io, md, flags=re.I)
+
+    # 5. Capitalize all I/O filenames and wrap in backticks throughout the markdown
+    # e.g. `CAPSO`.INP -> `CAPSO.INP`, capso.inp -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
+    md = re.sub(r"`([A-Za-z0-9_-]+)`\.(INP|OUT|inp|out|ans)`?", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
+    md = re.sub(r"`([A-Za-z0-9_-]+)\.(INP|OUT|inp|out|ans)`", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
+    md = re.sub(r"(?<!`)\b([A-Za-z0-9_-]+)\.(INP|OUT|inp|out)\b(?!`)", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
+
+    # 6. Standardize H4 headings: Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Giới hạn
+    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Yêu cầu\n", md)
+    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Dữ liệu vào\n", md)
+    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Kết quả\n", md)
+    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Ví dụ|VÍ DỤ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Ví dụ\n", md)
+    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC|Subtasks?|SUBTASKS?)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Giới hạn\n", md)
+
+    # Remove duplicate "Ví dụ:" right below "#### Ví dụ"
     md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
 
-    # 5. Normalize common spaced subscripts emitted by PDF extraction / LLMs (e.g. a 1, a2, ..., an or unicode ellipsis).
+    # 7. Split bullet points that got merged onto one line: e.g. "Dòng 1: ... • Dòng 2: ..."
+    md = re.sub(r"([.;])\s*[•*+-]\s*(Dòng\s+\d+|Test\s+\d+|Subtask\s+\d+|Thẻ\s+\d+)", r"\1\n- \2", md)
+    md = re.sub(r"(?<=\))\s*[•*+-]\s*(Dòng\s+\d+|Test\s+\d+|Subtask\s+\d+|Thẻ\s+\d+)", r"\n- \1", md)
+    md = re.sub(r"(?m)^\s*[•*+]\s+", "- ", md)
+
+    # 8. Common spaced subscripts: a1, a2, ..., an -> $a_1, a_2, \dots, a_n$
     sequence_pattern = re.compile(
         r"(?i)(?P<lead>[\s\(]*)\$?\s*([a-zA-Z])_?\s*1\s*\$?\s*,\s*\$?\s*(?:\2)_?\s*2\s*\$?\s*,\s*(?:\\dots|…|(?:\.\s*){3,})\s*,\s*\$?\s*(?:\2)_?\s*([nmkNMKL-Z])\s*\$?(?P<trail>[\s\)\.\,]*)"
     )
@@ -591,54 +622,58 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         if trail.startswith("("):
             trail = " " + trail
         return f"{lead}${var}_1, {var}_2, \\dots, {var}_{idx}${trail}"
-
     md = sequence_pattern.sub(_replace_seq, md)
 
-    # Remove stray dollars around single variable inside math expressions: e.g. 1\le $a_i$\le 10
-    md = re.sub(r"(\\le|\\ge|<|>|=)\s*\$([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\$\s*(\\le|\\ge|<|>|=)", r"\1 \2 \3", md)
+    # 9. Variable arithmetic: ai + aj -> $a_i + a_j$, a_i + a_j -> $a_i + a_j$
+    md = re.sub(r"\b([a-z])([ijk])\s*([+\-*/])\s*([a-z])([ijk])\b", r"$\1_\2 \3 \4_\5$", md)
+    md = re.sub(r"\b([a-z]_[a-z0-9]+)\s*([+\-*/])\s*([a-z]_[a-z0-9]+)\b", r"$\1 \2 \3$", md)
 
-    # 5. Normalize parens math expressions like (1 < n \le 10^6) or (1 \le a_i \le 10^6, 1 \le i \le n)
-    # Ensure space between math and open paren: e.g. $a_n$( -> $a_n$ (
-    md = re.sub(r"(?<=[a-zA-Z0-9_\}])\$\(", "$ (", md)
-    # Strip accidental $ wrapping around parens: $(1 \le n \le 10^6)$ or $($...$)$
-    md = re.sub(r"(?:^|(?<=\s))\$\(([^\$\n]*?)\)\$", r"(\1)", md)
-    md = re.sub(r"(?:^|(?<=\s))\$\(\$*([^\$\n]*?)\$*\)\$", r"(\1)", md)
+    # 10. In math context, ai, aj, ak -> a_i, a_j, a_k
+    md = re.sub(r"(?<=\b)(a|b|c|x|y)([ijk])(?=\s*(?:<=|>=|<|>|=|\\le|\\ge|\+|-|\*|\/|\)))", r"\1_\2", md)
+    md = re.sub(r"(?<=[(,\s])(a|b|c|x|y)([ijk])(?=\s*<=|\s*<|\s*=)", r"\1_\2", md)
 
-    def _clean_parens(m):
-        inner = m.group(1).replace("$", "").strip()
-        return f"(${inner}$)"
+    # 11. Expressions inside parentheses: (1 <= i < j <= n), (1 <= ai <= 10^6, 1 <= i <= n)
+    def _wrap_paren_math(m):
+        inner = m.group(1).strip()
+        if any(op in inner for op in ["<=", ">=", "\\le", "\\ge", "=", "<", ">"]):
+            inner = inner.replace("<=", r"\le ").replace(">=", r"\ge ")
+            inner = re.sub(r"10\^(\d+)", r"10^{\1}", inner)
+            inner = re.sub(r"\$+", "", inner)
+            return f"(${inner}$)"
+        return m.group(0)
 
-    md = re.sub(r"\(([^\(\)\n]*?\\(?:dots|cdots|cdot|le|ge|ne|times|to)\b[^\(\)\n]*?)\)", _clean_parens, md)
+    md = re.sub(r"\(([a-zA-Z0-9_\^\{\}\s,\\\+\-\*\/<>=]+)\)", _wrap_paren_math, md)
 
-    # 6. Wrap math comparison chains like 1 <= i < j <= n
-    def _wrap_ineq_chain(m):
+    # 12. Inequality chains outside parentheses (ignoring html <br>):
+    # e.g. 1 < n <= 10^6, 10^3 < n <= 10^6
+    term = r"(?:10\^\{\d+\}|10\^\d+|\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z]+)"
+    op = r"(?:<=|>=|(?<!<)<(?!br)|(?<!>)>(?!br)|\\le|\\ge)"
+    chain_p = re.compile(rf"(?<!\$)\b({term}\s*{op}\s*{term}(?:\s*{op}\s*{term})*)\b(?!\$)")
+    def _wrap_chain(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
             return m.group(0)
-        s = m.group(0).replace("<=", r"\le ").replace(">=", r"\ge ")
+        s = m.group(1).replace("<=", r"\le ").replace(">=", r"\ge ")
+        s = re.sub(r"10\^(\d+)", r"10^{\1}", s)
         return f"${s}$"
+    md = chain_p.sub(_wrap_chain, md)
 
-    pattern_chain = re.compile(
-        r"(?<!\$)\b(\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<=|<|\\le)\s*([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<=|<|\\le)\s*([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])(?:\s*(?:<=|<|\\le)\s*(\d+|[a-zA-Z]))*(?!\$)"
-    )
-    md = pattern_chain.sub(_wrap_ineq_chain, md)
-
-    # 7. Fix whitespace-separated variable subscripts from PDF OCR: a i -> a_i, a j -> a_j, w i -> w_i, a i,j -> a_{i,j}
+    # 13. Fix whitespace-separated variable subscripts from PDF OCR: a i -> a_i, a j -> a_j, w i -> w_i, a i,j -> a_{i,j}
     md = re.sub(r"(?<!\$)\ba\s+([ijk])\b(?!\$)", r"a_\1", md)
     md = re.sub(r"(?<!\$)\bw\s+([ijk])\b(?!\$)", r"w_\1", md)
     md = re.sub(r"(?<!\$)\ba\s+i\s*,\s*j\b(?!\$)", r"a_{i,j}", md)
 
-    # 8. Dimensions with \times: e.g. m\times n -> $m \times n$, k\times k -> $k \times k$
+    # 14. Dimensions with \times: e.g. m\times n -> $m \times n$, k\times k -> $k \times k$
     md = re.sub(
         r"(?<!\$)\b([a-zA-Z0-9]+)\s*\\times\s*([a-zA-Z0-9]+)\b(?!\$)",
         lambda m: f"${m.group(1)} \\times {m.group(2)}$",
         md,
     )
 
-    # 9. Isolated single equality: e.g. K = 2, K = 3
+    # 15. Isolated single equality: e.g. K = 2, K = 3
     md = re.sub(r"(?<!\$)\b([A-Z])\s*=\s*(\d+)\b(?!\$)", r"$\1 = \2$", md)
 
-    # 10. Chains with commas like 1\le m, n\le 100 or 100 < m, n \le 1000
+    # 16. Chains with commas like 1\le m, n\le 100 or 100 < m, n \le 1000
     def _wrap_comma_chain(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
@@ -650,47 +685,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     )
     md = pattern_comma_chain.sub(_wrap_comma_chain, md)
 
-    # 11. Arithmetic between subscript variables: e.g. a_i + a_j -> $a_i + a_j$
-    def _wrap_arith(m):
-        prefix = md[: m.start()]
-        if prefix.count("$") % 2 == 1:
-            return m.group(0)
-        return f"${m.group(0)}$"
-
-    md = re.sub(r"\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)", _wrap_arith, md)
-
-    # 12. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$ (e.g. 10^3 < n \le 10^6, n\le 10^{3})
-    def _wrap_raw_ineq(m):
-        prefix = md[: m.start()]
-        if prefix.count("$") % 2 == 1:
-            return m.group(0)
-        s = m.group(0).strip()
-        return f"${s}$"
-
-    pattern_raw_ineq = re.compile(
-        r"(?<!\$)\b((?:10\^\{\d+\}|10\^\d+|\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:<|<=|>|>=|\\le|\\ge)\s*[^\n,;\.\$]*?\\(?:le|ge)[^\n,;\.\$]*)"
-    )
-    md = pattern_raw_ineq.sub(_wrap_raw_ineq, md)
-
-    # Also match single inequality: e.g. n\le 10^{3} or K\le n
-    pattern_single_ineq = re.compile(
-        r"(?<!\$)\b([a-zA-Z0-9_\^\{\}]+\s*\\(?:le|ge)\s*[a-zA-Z0-9_\^\{\}]+)(?!\$)"
-    )
-    md = pattern_single_ineq.sub(_wrap_raw_ineq, md)
-
-    # 13. Subscript variables outside math mode (e.g. a_i, a_j, w_i)
-    def _wrap_subscript_var(m):
-        prefix = md[: m.start()]
-        if prefix.count("$") % 2 == 1:
-            return m.group(0)
-        return f"${m.group(0)}$"
-
-    md = re.sub(r"\b([a-zA-Z])_([ijkmn])\b", _wrap_subscript_var, md)
-
-    # 14. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
-    md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
-
-    # 15. Single variables in common Vietnamese CP phrases
+    # 17. Single variables in common Vietnamese CP phrases
     md = re.sub(r"(?i)\bchứa\s+(số\s+nguyên\s+dương\s+)?n\b", r"chứa \1$n$", md)
     md = re.sub(r"(?i)\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
     md = re.sub(r"(?i)\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
@@ -699,11 +694,27 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"(?i)\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
     md = re.sub(r"\bchỉ\s+số\s+\(i,\s*j\)", r"chỉ số $(i, j)$", md)
 
-    # 16. Convert <= and >= to \le and \ge inside math mode
+    # 18. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
+    md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
+
+    # 19. Convert <= and >= to \le and \ge inside math mode
     md = re.sub(r"(\$[^$\n]*?)(?:<=)(\s*[^$\n]*?\$)", r"\1\\le \2", md)
     md = re.sub(r"(\$[^$\n]*?)(?:>=)(\s*[^$\n]*?\$)", r"\1\\ge \2", md)
 
-    # 17. Clean double dollars inside single lines
+    # 20. Fix literal \n inside markdown table cells
+    table_lines = []
+    for line in md.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            line = re.sub(r"(?<!\\)\\n", "<br>", line)
+            line = line.replace(r"\n", "<br>")
+        table_lines.append(line)
+    md = "\n".join(table_lines)
+
+    # 21. Format sample table if needed
+    md = format_sample_table(md, io_filename)
+
+    # 22. Clean double dollars inside single lines
     lines = []
     for line in md.split("\n"):
         if not line.strip().startswith("$$") and not line.strip().endswith("$$"):
@@ -711,49 +722,19 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         lines.append(line)
     md = "\n".join(lines)
 
-    # 18. Fix accidental split words like 'c hia' -> 'chia'
+    # 23. Fix accidental split words like 'c hia' -> 'chia'
     md = re.sub(r"\bc\s+hia\b", "chia", md)
 
-    # 19. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
+    # 24. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
 
-    # 20. Ensure example table is a markdown table
-    md = format_sample_table(md, io_filename)
+    # Ensure space between math closing and parenthesis opening: $a_n$($ -> $a_n$ ($
+    md = re.sub(r"\$([a-zA-Z0-9_\^\{\}]+)\$\(", r"$\1$ (", md)
+    md = re.sub(r"\n{3,}", "\n\n", md)
 
-    # 21. Clean any leftover placeholder <TÊN_BÀI>.INP / <TÊN_BÀI>.OUT
-    target_io = (io_filename or "").strip().upper()
-    if not target_io:
-        m_slug = re.search(r"\b([A-Za-z0-9_-]+)\.(?:INP|inp)\b", md)
-        if m_slug:
-            target_io = m_slug.group(1).upper()
-
-    if target_io:
-        md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.INP`?", f"`{target_io}.INP`", md, flags=re.I)
-        md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.OUT`?", f"`{target_io}.OUT`", md, flags=re.I)
-        md = re.sub(r"<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI)\s*>", target_io, md, flags=re.I)
-
-    # 22. Capitalize all I/O filenames and wrap in backticks throughout the markdown
-    # e.g. capso.inp -> `CAPSO.INP`, CAPSO.INP -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
-    def _upper_io_file(m):
-        slug = m.group(1).upper()
-        ext = m.group(2).upper()
-        return f"`{slug}.{ext}`"
-
-    md = re.sub(
-        r"`?([A-Za-z0-9_-]+)\.(INP|OUT|inp|out)`?",
-        _upper_io_file,
-        md,
-    )
-
-    # 23. Ensure standard H4 headings for Dữ liệu vào, Kết quả, Yêu cầu, Giới hạn
-    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Dữ liệu vào\n", md)
-    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Kết quả\n", md)
-    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Yêu cầu\n", md)
-    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Giới hạn\n", md)
-
-    return md
+    return md.strip()
 
 
 def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
@@ -811,7 +792,7 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 *LƯU Ý BẢNG VÍ DỤ:*
 - Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
 - Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
-- Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `[MÃ_BÀI].INP` và `[MÃ_BÀI].OUT`), TUYỆT ĐỐI KHÔNG ghi chữ chung chung `<TÊN_BÀI>`.
+- Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, hoặc `stdin` và `stdout` nếu dùng luồng chuẩn).
 
 #### Giới hạn
 [Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
