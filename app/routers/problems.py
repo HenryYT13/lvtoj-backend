@@ -51,6 +51,15 @@ def _check_access(db: Session, p: Problem, user: Optional[User], contest_id: Opt
     if user and user.role == "admin":
         return
 
+    from ..models import Exam, ExamProblem
+    in_public_exam = db.scalar(
+        select(ExamProblem)
+        .join(Exam, Exam.id == ExamProblem.exam_id)
+        .where(ExamProblem.problem_id == p.id, Exam.is_public == True)
+    )
+    if in_public_exam:
+        return
+
     if contest_id:
         c = db.get(Contest, contest_id)
         if c:

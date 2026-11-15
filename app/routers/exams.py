@@ -366,6 +366,8 @@ def create_exam(
         prob = db.get(Problem, p_in.problem_id)
         if not prob:
             continue
+        if data.is_public:
+            prob.is_public = True
         ep = ExamProblem(
             exam_id=exam.id,
             problem_id=p_in.problem_id,
@@ -421,6 +423,8 @@ def update_exam(
             prob = db.get(Problem, p_in.problem_id)
             if not prob:
                 continue
+            if exam.is_public:
+                prob.is_public = True
             ep = ExamProblem(
                 exam_id=exam.id,
                 problem_id=p_in.problem_id,

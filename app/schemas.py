@@ -63,7 +63,7 @@ class ProblemBase(BaseModel):
     category: str = "HSG THPT"
     year: Optional[int] = Field(default=2026, ge=1990, le=2100)
     points: float = 100.0
-    is_public: bool = False
+    is_public: bool = True
     time_limit_ms: int = Field(default=1000, ge=100, le=20000)
     memory_limit_mb: int = Field(default=1024, ge=16, le=2048)
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")

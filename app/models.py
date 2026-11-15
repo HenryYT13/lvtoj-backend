@@ -27,7 +27,7 @@ class Problem(Base):
     category: Mapped[str] = mapped_column(String(64), default="HSG THPT")  # Đợt thi (HSG THPT, TS10, etc.)
     year: Mapped[Optional[int]] = mapped_column(Integer, default=2026, nullable=True, index=True)  # Năm thi
     points: Mapped[float] = mapped_column(Float, default=100.0)  # Điểm số
-    is_public: Mapped[bool] = mapped_column(Boolean, default=False)  # Mặc định ẩn
+    is_public: Mapped[bool] = mapped_column(Boolean, default=True)  # Mặc định công khai
     time_limit_ms: Mapped[int] = mapped_column(Integer, default=1000)
     memory_limit_mb: Mapped[int] = mapped_column(Integer, default=1024)
     io_filename: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
