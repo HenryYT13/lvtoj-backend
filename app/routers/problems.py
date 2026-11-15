@@ -11,10 +11,13 @@ from ..auth import get_current_user, get_optional_user, require_admin
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, TestCase, User
 from ..pdf2md_service import convert_pdf_to_markdown_files
+from ..testgen_service import generate_tests_with_groq
 from ..schemas import (
     BulkProblemCreateRequest,
     DirectoryImportRequest,
     DirectoryScanRequest,
+    GenerateTestsRequest,
+    GenerateTestsResponse,
     ProblemCreate,
     ProblemListItem,
     ProblemOut,
@@ -409,5 +412,29 @@ async def extract_pdf_markdown(
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+@router.post("/generate-tests", response_model=GenerateTestsResponse)
+async def generate_tests_for_problem(
+    req: GenerateTestsRequest,
+    _: User = Depends(require_admin),
+):
+    """Generate competitive programming test cases using Groq AI based on the problem statement."""
+    try:
+        tests = generate_tests_with_groq(
+            statement_md=req.statement_md,
+            count=req.count,
+            custom_prompt=req.custom_prompt,
+            api_key=req.api_key or None,
+        )
+        return {
+            "count": len(tests),
+            "tests": tests,
+        }
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(500, f"Lỗi khi sinh test bằng AI: {str(e)}")
+
 
 

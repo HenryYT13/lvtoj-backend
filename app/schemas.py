@@ -253,3 +253,24 @@ class LeaderboardRow(BaseModel):
     solved: int
     score: float
     submissions: int
+
+
+# ---- AI Test Generator ----
+class GenerateTestsRequest(BaseModel):
+    statement_md: str
+    count: int = Field(default=5, ge=1, le=20)
+    custom_prompt: Optional[str] = None
+    api_key: Optional[str] = None
+
+
+class GeneratedTestCase(BaseModel):
+    input_data: str
+    expected_output: str
+    is_sample: bool = False
+    note: Optional[str] = None
+
+
+class GenerateTestsResponse(BaseModel):
+    count: int
+    tests: List[GeneratedTestCase]
+
