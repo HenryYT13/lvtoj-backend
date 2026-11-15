@@ -650,6 +650,20 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         md = re.sub(r"`?<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI|TÊN_FILE|NAME)\s*>\.OUT`?", f"`{io_upper}.OUT`", md, flags=re.I)
         md = re.sub(r"<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI)\s*>", io_upper, md, flags=re.I)
 
+    # 22. Wrap I/O filenames in backticks throughout the markdown if not already wrapped
+    # e.g. CAPSO.INP -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
+    md = re.sub(
+        r"(?<![`/A-Za-z0-9_])([A-Za-z0-9_-]+\.(?:INP|OUT|inp|out))\b(?![`A-Za-z0-9_])",
+        r"`\1`",
+        md,
+    )
+
+    # 23. Ensure standard H4 headings for Dữ liệu vào, Kết quả, Yêu cầu, Giới hạn
+    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Dữ liệu vào\n", md)
+    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Kết quả\n", md)
+    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Yêu cầu\n", md)
+    md = re.sub(r"(?:^|\n)\s*(?:####\s*|\*\*)?(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC)(?:\*\*)?(?:\s*[:：]|\s*(?=\n))\s*", r"\n\n#### Giới hạn\n", md)
+
     return md
 
 
@@ -692,14 +706,14 @@ Mỗi bài gồm đầy đủ các mục theo thứ tự:
 [Yêu cầu chi tiết của bài toán]
 
 #### Dữ liệu vào
-[Mô tả tệp dữ liệu vào, ví dụ: Đọc từ tệp văn bản CAPSO.INP ...]
+[Mô tả chi tiết cấu trúc dữ liệu vào của bài theo đúng đề gốc. Nếu đề bài yêu cầu đọc từ file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.INP` cho bài CAPSO, `TRANH.INP` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu đọc từ luồng chuẩn thì ghi: Đọc từ bàn phím chuẩn (stdin)]
 
 #### Kết quả
-[Mô tả tệp kết quả ra, ví dụ: Ghi ra tệp văn bản CAPSO.OUT ...]
+[Mô tả chi tiết cấu trúc kết quả ra của bài theo đúng đề gốc. Nếu đề bài yêu cầu ghi ra file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.OUT` cho bài CAPSO, `TRANH.OUT` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu ghi ra luồng chuẩn thì ghi: Ghi ra màn hình chuẩn (stdout)]
 
 #### Ví dụ
 BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
-(Cột tiêu đề bắt buộc dùng đúng tên file thực tế của bài, ví dụ CAPSO.INP và CAPSO.OUT, TUYỆT ĐỐI KHÔNG ghi chữ chung chung <TÊN_BÀI>)
+(Cột tiêu đề bắt buộc dùng đúng tên file thực tế của từng bài tương ứng, ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, `TRANH.INP` và `TRANH.OUT` cho bài TRANH; nếu bài dùng stdin/stdout thì ghi `stdin` và `stdout`)
 | `CAPSO.INP` | `CAPSO.OUT` | Giải thích |
 | :- | :- | :- |
 | 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
@@ -708,7 +722,7 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 *LƯU Ý BẢNG VÍ DỤ:*
 - Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
 - Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
-- Tiêu đề cột input và output PHẢI là `<MÃ_BÀI>.INP` và `<MÃ_BÀI>.OUT` thực tế của bài đó, KHÔNG ghi `<TÊN_BÀI>`.
+- Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `[MÃ_BÀI].INP` và `[MÃ_BÀI].OUT`), TUYỆT ĐỐI KHÔNG ghi chữ chung chung `<TÊN_BÀI>`.
 
 #### Giới hạn
 [Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
