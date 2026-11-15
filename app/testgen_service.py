@@ -31,7 +31,7 @@ def generate_tests_with_groq(
     if not statement_md or not statement_md.strip():
         raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
 
-    count = max(1, min(count, 20))
+    count = max(1, min(count, 50))
 
     extra_instruction = f"\nYÊU CẦU ĐẶC BIỆT TỪ NGƯỜI DÙNG: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
 

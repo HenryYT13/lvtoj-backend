@@ -258,7 +258,7 @@ class LeaderboardRow(BaseModel):
 # ---- AI Test Generator ----
 class GenerateTestsRequest(BaseModel):
     statement_md: str
-    count: int = Field(default=5, ge=1, le=20)
+    count: int = Field(default=5, ge=1, le=50)
     custom_prompt: Optional[str] = None
     api_key: Optional[str] = None
 
