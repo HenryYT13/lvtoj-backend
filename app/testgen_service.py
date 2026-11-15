@@ -17,6 +17,76 @@ except ImportError:
         _DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
+def _parse_tests_from_text(raw_text: str) -> List[Dict]:
+    """Parse list of test case dicts from model response, using JSON parse and regex fallback."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    candidate_json = cleaned[start : end + 1] if (start != -1 and end != -1 and end > start) else cleaned
+
+    result = None
+    for cand in [
+        candidate_json,
+        cleaned,
+        re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", candidate_json),
+        re.sub(r"\\(?![/\"\\])", r"\\\\", candidate_json),
+    ]:
+        try:
+            result = json.loads(cand, strict=False)
+            if result:
+                break
+        except Exception:
+            pass
+
+    raw_tests = []
+    if isinstance(result, dict):
+        raw_tests = result.get("tests", [])
+    elif isinstance(result, list):
+        raw_tests = result
+
+    # Fallback regex extractor if direct JSON parse didn't get tests
+    if not raw_tests:
+        obj_pattern = re.compile(
+            r"\{\s*(?:\"test_number\"\s*:\s*\d+\s*,\s*)?\"input_data\"\s*:\s*(\"(?:\\.|[^\"])*\")\s*,\s*\"expected_output\"\s*:\s*(\"(?:\\.|[^\"])*\")(?:[^{}]*?\"is_sample\"\s*:\s*(true|false))?(?:[^{}]*?\"note\"\s*:\s*(\"(?:\\.|[^\"])*\"))?\s*\}",
+            re.DOTALL,
+        )
+        for m in obj_pattern.finditer(cleaned):
+            try:
+                inp = json.loads(m.group(1), strict=False)
+                out = json.loads(m.group(2), strict=False)
+                is_samp = m.group(3) == "true" if m.group(3) else False
+                note = json.loads(m.group(4), strict=False) if m.group(4) else ""
+                raw_tests.append({
+                    "input_data": inp,
+                    "expected_output": out,
+                    "is_sample": is_samp,
+                    "note": note,
+                })
+            except Exception:
+                pass
+
+    parsed = []
+    for t in raw_tests:
+        inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
+        out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
+        if inp or out:
+            parsed.append({
+                "input_data": inp,
+                "expected_output": out,
+                "is_sample": bool(t.get("is_sample", False)),
+                "note": str(t.get("note", "")).strip(),
+            })
+    return parsed
+
+
 def generate_tests_with_groq(
     statement_md: str,
     count: int = 5,
@@ -53,9 +123,11 @@ Nhiệm vụ của bạn là đọc và phân tích kỹ lưỡng đề bài to�
 Sau đó, hãy sinh ra ĐÚNG CHÍNH XÁC {count} bộ test case (gồm input_data và expected_output) tuyệt đối chính xác 100%.
 
 QUY TẮC BẮT BUỘC KHI SINH TEST:
-1. SỐ LƯỢNG TEST BẮT BUỘC (QUAN TRỌNG):
-   - Mảng "tests" trong JSON trả về PHẢI CÓ ĐÚNG CHÍNH XÁC {count} PHẦN TỬ.
-   - TUYỆT ĐỐI KHÔNG sinh nhiều hơn {count} test và KHÔNG sinh ít hơn {count} test (không thừa, không thiếu dù chỉ 1 test).
+1. SỐ LƯỢNG TEST BẮT BUỘC & ĐÁNH SỐ THỨ TỰ (CỰC KỲ QUAN TRỌNG):
+   - Trong mỗi test case, bạn BẮT BUỘC phải có trường "test_number" bắt đầu từ 1 và tăng dần liên tục: 1, 2, 3, ..., {count}.
+   - Bạn TUYỆT ĐỐI KHÔNG ĐƯỢC DỪNG LẠI và KHÔNG ĐƯỢC ĐÓNG MẢNG "tests" khi "test_number" chưa đạt tới {count}!
+   - Hãy sinh đầy đủ, tuần tự từng test cho tới khi hoàn thành test số {count} mới được đóng mảng "tests".
+   - Mảng "tests" phải có ĐÚNG CHÍNH XÁC {count} phần tử (từ test 1 đến test {count}).
 
 2. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
    - input_data phải tuân thủ tuyệt đối cấu trúc đầu vào của đề bài (số lượng dòng, thứ tự các biến, dấu cách giữa các số).
@@ -83,16 +155,18 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
 {statement_md.strip()}
 ---
 
-SCHEMA JSON TRẢ VỀ:
+SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
 {{
   "tests": [
     {{
+      "test_number": 1,
       "input_data": "7\\n3 6 8 5 3 5 7",
       "expected_output": "6",
       "is_sample": true,
       "note": "Test ví dụ mẫu trong đề"
     }},
     {{
+      "test_number": 2,
       "input_data": "1\\n5",
       "expected_output": "0",
       "is_sample": false,
@@ -151,81 +225,65 @@ SCHEMA JSON TRẢ VỀ:
                     if not text_response.strip() and choice.get("message", {}).get("reasoning"):
                         text_response = choice["message"]["reasoning"]
 
-                    cleaned = text_response.strip()
-                    if not cleaned:
-                        break
+                    parsed_tests = _parse_tests_from_text(text_response)
 
-                    if cleaned.startswith("```"):
-                        lines = cleaned.splitlines()
-                        if lines and lines[0].startswith("```"):
-                            lines = lines[1:]
-                        if lines and lines[-1].startswith("```"):
-                            lines = lines[:-1]
-                        cleaned = "\n".join(lines).strip()
-
-                    start = cleaned.find("{")
-                    end = cleaned.rfind("}")
-                    if start != -1 and end != -1 and end > start:
-                        cleaned = cleaned[start : end + 1]
-
-                    result = None
-                    for cand in [
-                        cleaned,
-                        re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned),
-                        re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned),
-                    ]:
-                        try:
-                            result = json.loads(cand, strict=False)
-                            if result:
-                                break
-                        except Exception:
-                            pass
-
-                    raw_tests = []
-                    if isinstance(result, dict):
-                        raw_tests = result.get("tests", [])
-                    elif isinstance(result, list):
-                        raw_tests = result
-
-                    # Fallback regex extractor if direct JSON parse didn't get tests
-                    if not raw_tests:
-                        obj_pattern = re.compile(
-                            r"\{\s*\"input_data\"\s*:\s*(\"(?:\\.|[^\"])*\")\s*,\s*\"expected_output\"\s*:\s*(\"(?:\\.|[^\"])*\")(?:[^{}]*?\"is_sample\"\s*:\s*(true|false))?(?:[^{}]*?\"note\"\s*:\s*(\"(?:\\.|[^\"])*\"))?\s*\}",
-                            re.DOTALL,
-                        )
-                        for m in obj_pattern.finditer(cleaned):
+                    if parsed_tests:
+                        # Nếu model sinh thiếu so với yêu cầu, tự động gọi backfill bù thêm cho đủ 100%
+                        if len(parsed_tests) < count:
+                            missing = count - len(parsed_tests)
                             try:
-                                inp = json.loads(m.group(1), strict=False)
-                                out = json.loads(m.group(2), strict=False)
-                                is_samp = m.group(3) == "true" if m.group(3) else False
-                                note = json.loads(m.group(4), strict=False) if m.group(4) else ""
-                                raw_tests.append({
-                                    "input_data": inp,
-                                    "expected_output": out,
-                                    "is_sample": is_samp,
-                                    "note": note,
-                                })
+                                backfill_prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming.
+ĐỀ BÀI:
+---
+{statement_md.strip()}
+---
+
+Trước đó bạn đã sinh được {len(parsed_tests)} test case.
+NHIỆM VỤ: Hãy sinh TIẾP THÊM ĐÚNG CHÍNH XÁC {missing} BỘ TEST CASE TIẾP THEO (đánh số test_number từ {len(parsed_tests) + 1} đến {count}).
+Đảm bảo định dạng chuẩn xác, đa dạng các trường hợp biên và tính toán expected_output đúng 100%.
+
+SCHEMA JSON TRẢ VỀ:
+{{
+  "tests": [
+    {{
+      "test_number": {len(parsed_tests) + 1},
+      "input_data": "...",
+      "expected_output": "...",
+      "is_sample": false,
+      "note": "Test biên bổ sung"
+    }}
+  ]
+}}
+"""
+                                bf_payload = {
+                                    "model": model_name,
+                                    "messages": [{"role": "user", "content": backfill_prompt}],
+                                    "temperature": 0.2,
+                                    "max_tokens": 8192,
+                                }
+                                if "gpt-oss" in model_name:
+                                    bf_payload["reasoning_effort"] = "low"
+                                bf_req = urllib.request.Request(
+                                    url,
+                                    data=json.dumps(bf_payload).encode("utf-8"),
+                                    headers={
+                                        "Content-Type": "application/json",
+                                        "Authorization": f"Bearer {key}",
+                                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                                    },
+                                )
+                                with urllib.request.urlopen(bf_req, timeout=60) as bf_resp:
+                                    bf_data = json.loads(bf_resp.read().decode("utf-8"))
+                                    bf_text = bf_data["choices"][0].get("message", {}).get("content") or ""
+                                    extra_tests = _parse_tests_from_text(bf_text)
+                                    if extra_tests:
+                                        parsed_tests.extend(extra_tests)
                             except Exception:
                                 pass
 
-                    if raw_tests:
-                        parsed_tests = []
-                        for t in raw_tests:
-                            inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
-                            out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
-                            if inp or out:
-                                parsed_tests.append({
-                                    "input_data": inp,
-                                    "expected_output": out,
-                                    "is_sample": bool(t.get("is_sample", False)),
-                                    "note": str(t.get("note", "")).strip(),
-                                })
-
-                        if parsed_tests:
-                            if not any(t["is_sample"] for t in parsed_tests):
-                                parsed_tests[0]["is_sample"] = True
-                            # Trả về ĐÚNG CHÍNH XÁC số lượng test được yêu cầu (cắt nếu model sinh thừa)
-                            return parsed_tests[:count]
+                        if not any(t["is_sample"] for t in parsed_tests):
+                            parsed_tests[0]["is_sample"] = True
+                        return parsed_tests[:count]
 
                     last_error = f"Model {model_name} không trả về cấu trúc test case JSON hợp lệ."
                     break
