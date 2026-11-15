@@ -460,34 +460,55 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     sequence_pattern = re.compile(
         r"(?i)(?P<lead>\s*)\$?\s*a_?\s*1\s*\$?\s*,\s*\$?\s*a_?\s*2\s*\$?\s*,\s*(?:\\dots|\.\.\.)\s*,\s*\$?\s*a_?\s*n\s*\$?(?P<trail>\s*)"
     )
-    sequences = []
     md = sequence_pattern.sub(
-        lambda m: (
-            sequences.append(m.group("lead") + r"$a_1, a_2, \dots, a_n$" + m.group("trail"))
-            or f"__ARRAY_SEQUENCE_{len(sequences)-1}__"
-        ),
+        lambda m: m.group("lead") + r"$a_1, a_2, \dots, a_n$" + m.group("trail"),
         md,
     )
-    # Fix isolated forms both inside and outside existing math delimiters
-    md = re.sub(r"(?i)\ba\s+n\b", r"a_n", md)
-    md = re.sub(r"(?i)\ba\s+(\d+)\b", r"a_\1", md)
-    md = re.sub(r"(?<![$\\w])a_([1-9]\d*|n|i|j|k)(?![$\\w])", r"$a_\1$", md)
-    md = re.sub(r"(\$a_\d+\$)(?=\S)", r"\1 ", md)
-    for index, sequence in enumerate(sequences):
-        md = md.replace(f"__ARRAY_SEQUENCE_{index}__", sequence)
+    # Ensure space before open paren if sequence is followed by (
+    md = re.sub(r"(\$a_1, a_2, \\dots, a_n\$)(\()", r"\1 \2", md)
 
-    # 5. Fix math expressions and inequalities
-    md = re.sub(r"(?<!\$)\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)(?!\$)", r"$\1 \2 \3$", md)
-    md = re.sub(r"(?<!\$)\b([0-9a-zA-Z_]+)\s*(<=|<|\\le|\\ge|>=)\s*([0-9a-zA-Z_]+)\s*(<=|<|\\le|\\ge|>=)\s*([0-9a-zA-Z_]+)(?!\$)", r"$\1 \2 \3 \4 \5$", md)
-    md = re.sub(r"\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
-    md = re.sub(r"\bChứa\s+n\s+số\b", r"Chứa $n$ số", md)
-    md = re.sub(r"\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
-    md = re.sub(r"\bdãy\s+a\s+gồm\b", r"dãy $a$ gồm", md)
-    md = re.sub(r"\btrong\s+dãy\s+a\b", r"trong dãy $a$", md)
-    md = re.sub(r"\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
+    # 5. Fix parenthesized math expressions like (1 < n \le 10^6) or (1 \le a_i \le 10^6, 1 \le i \le n)
+    def _wrap_parens(m):
+        inner = m.group(1).replace("$", "").strip()
+        return f"(${inner}$)"
+
+    md = re.sub(r"\(([^\(\)\n]*?\\(?:le|ge|ne|times|to)\b[^\(\)\n]*)\)", _wrap_parens, md)
+
+    # 6. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$
+    def _wrap_raw_ineq(m):
+        prefix = md[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)  # already inside math mode
+        return f"${m.group(0)}$"
+
+    md = re.sub(
+        r"\b((?:10\^\{\d+\}|10\^\d+|\d+|\w+)\s*(?:<|<=|>|>=|\\le|\\ge)\s*[^\n,;\.]*?\\(?:le|ge)[^\n,;\.]*)",
+        _wrap_raw_ineq,
+        md,
+    )
+
+    # 7. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
+    md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
+
+    # 8. Fix math expressions and inequalities
+    def _wrap_expr(m):
+        prefix = md[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        return f"${m.group(0)}$"
+
+    md = re.sub(r"\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)", _wrap_expr, md)
+
+    # 9. Single variables in common phrases
+    md = re.sub(r"(?i)\bchứa\s+(số\s+nguyên\s+dương\s+)?n\b", r"chứa \1$n$", md)
+    md = re.sub(r"(?i)\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
+    md = re.sub(r"(?i)\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
+    md = re.sub(r"(?i)\bdãy\s+a\b", r"dãy $a$", md)
+    md = re.sub(r"(?i)\btrong\s+dãy\s+a\b", r"trong dãy $a$", md)
+    md = re.sub(r"(?i)\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
     md = re.sub(r"\bchỉ\s+số\s+\(i,\s*j\)", r"chỉ số $(i, j)$", md)
 
-    # Convert <= and >= to \le and \ge inside math mode
+    # 10. Convert <= and >= to \le and \ge inside math mode
     md = re.sub(r"(\$[^$\n]*?)(?:<=)(\s*[^$\n]*?\$)", r"\1\\le \2", md)
     md = re.sub(r"(\$[^$\n]*?)(?:>=)(\s*[^$\n]*?\$)", r"\1\\ge \2", md)
 
@@ -496,7 +517,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
 
-    # 6. Ensure example table is a markdown table
+    # 11. Ensure example table is a markdown table
     md = format_sample_table(md, io_filename)
 
     return md
