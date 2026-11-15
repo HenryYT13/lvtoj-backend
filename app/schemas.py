@@ -1,7 +1,8 @@
 from datetime import datetime
+import re
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
 Language = Literal["cpp17", "python3"]
@@ -68,6 +69,29 @@ class ProblemBase(BaseModel):
     sample_input: str = ""
     sample_output: str = ""
 
+    @field_validator("io_filename", mode="before")
+    @classmethod
+    def clean_io_filename(cls, v):
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s:
+            return None
+        # Remove extension like .inp, .out
+        s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
+        # Remove all spaces and disallowed characters
+        s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+        return s or None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def clean_code(cls, v):
+        if not v:
+            return v
+        s = str(v).strip().upper()
+        s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+        return s
+
 
 class ProblemCreate(ProblemBase):
     test_cases: List[TestCaseCreate] = []
@@ -87,6 +111,27 @@ class ProblemUpdate(BaseModel):
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
+
+    @field_validator("io_filename", mode="before")
+    @classmethod
+    def clean_io_filename(cls, v):
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s:
+            return None
+        s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
+        s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+        return s or None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def clean_code(cls, v):
+        if v is None:
+            return None
+        s = str(v).strip().upper()
+        s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+        return s or None
 
 
 class ProblemListItem(ORM):

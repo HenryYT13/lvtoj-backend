@@ -378,6 +378,13 @@ def extract_contest_overview(full_text: str) -> Dict[str, Dict]:
     return overview_map
 
 
+def normalize_io_slug(val: Optional[str], default_code: str = "") -> str:
+    s = str(val or default_code).strip()
+    s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
+    s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+    return s.lower() if s else default_code.lower().strip()
+
+
 def split_problems_heuristic(full_text: str) -> List[Dict]:
     """Split the PDF full text into distinct problems and format each with Markdown + LaTeX."""
     overview = extract_contest_overview(full_text)
@@ -433,7 +440,7 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
         formatted = format_latex_math(cleaned)
         formatted = format_subtasks_and_sections(formatted)
 
-        io_name = info.get("io_filename") or code.lower()
+        io_name = normalize_io_slug(info.get("io_filename"), code)
         formatted = format_sample_table(formatted, io_name)
 
         # Ensure top heading is clean
@@ -507,7 +514,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         inner = m.group(1).replace("$", "").strip()
         return f"(${inner}$)"
 
-    md = re.sub(r"\(([^\(\)\n]*?\\(?:le|ge|ne|times|to)\b[^\(\)\n]*?)\)", _clean_parens, md)
+    md = re.sub(r"\(([^\(\)\n]*?\\(?:dots|cdots|cdot|le|ge|ne|times|to)\b[^\(\)\n]*?)\)", _clean_parens, md)
 
     # 6. Wrap math comparison chains like 1 <= i < j <= n
     def _wrap_ineq_chain(m):
@@ -801,7 +808,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 
                 if probs:
                     for p in probs:
-                        p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
+                        c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
+                        p["code"] = c
+                        p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
+                        p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p["io_filename"])
                     return probs
         except urllib.error.HTTPError as e:
             error_body = ""
@@ -827,7 +837,7 @@ def convert_pdf_to_markdown_files(
     pdf_path: str,
     output_dir: Optional[str] = None,
     api_key: Optional[str] = None,
-) -> List[Dict]:
+    ) -> List[Dict]:
     """Main entrypoint: Converts a PDF file into individual <ProblemCode>.md files."""
     if not os.path.exists(pdf_path):
         raise FileNotFoundError(f"Không tìm thấy file: {pdf_path}")
@@ -847,7 +857,8 @@ def convert_pdf_to_markdown_files(
 
     saved_files = []
     for p in problems:
-        code = p["code"].upper().strip()
+        code = re.sub(r"[^A-Za-z0-9_-]", "", str(p["code"]).upper().strip()) or "BAI"
+        io_name = normalize_io_slug(p.get("io_filename"), code)
         filename = f"{code}.md"
         filepath = os.path.join(output_dir, filename)
 
@@ -857,7 +868,7 @@ def convert_pdf_to_markdown_files(
         saved_files.append({
             "code": code,
             "title": p.get("title", code),
-            "io_filename": p.get("io_filename", code.lower()),
+            "io_filename": io_name,
             "points": p.get("points", 100.0),
             "filename": filename,
             "filepath": filepath,
