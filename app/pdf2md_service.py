@@ -69,6 +69,19 @@ def format_latex_math(text: str) -> str:
     text = re.sub(r"(?<!\$)\\to(?!\$)", r"$\\to$", text)
 
     # 4. Standard variable subscripts:
+    # Repair common PDF extraction output for a sequence: "a 1, a 2, ..., a n".
+    text = re.sub(
+        r"(?i)\ba\s*1\s*,\s*a\s*2\s*,\s*(?:\\dots|\.\.\.)\s*,\s*a\s*n\b",
+        r"$a_1, a_2, \\dots, a_n$",
+        text,
+    )
+    # In mathematical lists, repair whitespace-separated subscripts: a 1, a 2, a 3.
+    text = re.sub(
+        r"(?i)\ba\s*([1-9]\d*)\s*,\s*a\s*([1-9]\d*)(?:\s*,\s*a\s*([1-9]\d*))+",
+        lambda m: "$" + re.sub(r",\s*", ", ", re.sub(r"(?i)\ba\s*(\d+)", r"a_\1", m.group(0))) + "$",
+        text,
+    )
+
     # A1, A2, ..., AN -> $A_1, A_2, \dots, A_N$
     text = re.sub(
         r"\b([A-Za-z])1,\s*([A-Za-z])2,\s*(?:\\dots|\.\.\.),\s*([A-Za-z])([Nnmk])\b",
@@ -400,7 +413,16 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
-    # 2. Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words)
+    # 2. Normalize common spaced subscripts emitted by PDF extraction / LLMs.
+    md = re.sub(
+        r"(?i)\ba\s*1\s*,\s*a\s*2\s*,\s*(?:\\dots|\.\.\.)\s*,\s*a\s*n\b",
+        r"$a_1, a_2, \\dots, a_n$",
+        md,
+    )
+    md = re.sub(r"(?i)(?<![\w$])a\s+n(?![\w$])", r"$a_n$", md)
+    md = re.sub(r"(?i)(?<![\w$])a\s+(\d+)(?![\w$])", r"$a_\1$", md)
+
+    # Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
