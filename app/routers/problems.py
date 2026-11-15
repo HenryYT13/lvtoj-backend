@@ -437,7 +437,7 @@ async def generate_tests_for_problem(
             custom_prompt=req.custom_prompt,
             api_key=req.api_key or None,
         )
-        final_tests = tests[:req.count]
+        final_tests = tests
         return {
             "count": len(final_tests),
             "tests": final_tests,

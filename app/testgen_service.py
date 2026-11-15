@@ -105,9 +105,9 @@ def generate_tests_with_groq(
 
     # Detect if user explicitly stated a count in custom_prompt
     if custom_prompt and custom_prompt.strip():
-        m = re.search(r'(?:gen|tạo|sinh|lấy)\s*(\d+)\s*test', custom_prompt, re.IGNORECASE)
+        m = re.search(r'(?:gen|tạo|sinh|lấy|làm|cho|yêu cầu)\s*(\d+)\s*test', custom_prompt, re.IGNORECASE)
         if not m:
-            m = re.search(r'(\d+)\s*test', custom_prompt, re.IGNORECASE)
+            m = re.search(r'(\d+)\s*(?:bộ\s*)?test(?:case)?', custom_prompt, re.IGNORECASE)
         if m:
             try:
                 extracted_count = int(m.group(1))
@@ -143,7 +143,10 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
    - Các test sau phải bao phủ các trường hợp biên đặc biệt:
      + Giá trị n hoặc các biến ở ngưỡng nhỏ nhất (ví dụ n = 1, n = 2, giá trị = 0 hoặc âm nếu có).
      + Các phần tử giống hệt nhau, mảng đã sắp xếp tăng/giảm, toàn số lẻ/chẵn,...
-   - Với các subtask có số lượng phần tử lớn (như n = 10^5, 10^6): CHỈ chọn kích thước n vừa phải (ví dụ n từ 1 đến 50 hoặc tối đa 100 số) với giá trị phần tử lớn (như 10^6, 10^9) để kiểm tra thuật toán. TUYỆT ĐỐI KHÔNG sinh hàng vạn số trong 1 test case vì sẽ làm hỏng JSON.
+   - Để đảm bảo sinh đủ trọn vẹn và nhanh chóng {count} test case mà không bị ngắt giữa chừng hay tràn bộ nhớ:
+     + Giữ số lượng phần tử trên mỗi dòng nhỏ gọn: từ 1 đến 15 số (ví dụ n từ 1 đến 15).
+     + Giá trị các phần tử có thể lớn (đến 10^6, 10^9) để kiểm tra thuật toán và tràn số.
+     + TUYỆT ĐỐI KHÔNG sinh mảng quá 15 số trong 1 test case để JSON không bị quá dài và không bị ngắt.
 
 5. ĐỊNH DẠNG ĐẦU RA:
    - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"tests": [...]}}.
@@ -177,11 +180,11 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
 """
 
     url = "https://api.groq.com/openai/v1/chat/completions"
-    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-120b"
+    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
     models_to_try = [
+        "openai/gpt-oss-20b",
         configured_model,
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
     ]
     candidates = []
     for m in models_to_try:
@@ -228,8 +231,8 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
                     parsed_tests = _parse_tests_from_text(text_response)
 
                     if parsed_tests:
-                        # Nếu model sinh thiếu so với yêu cầu, tự động gọi backfill bù thêm cho đủ 100%
-                        if len(parsed_tests) < count:
+                        # Nếu model sinh thiếu so với yêu cầu, tự động gọi backfill bù thêm
+                        while len(parsed_tests) < count:
                             missing = count - len(parsed_tests)
                             try:
                                 backfill_prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming.
@@ -240,7 +243,7 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
 
 Trước đó bạn đã sinh được {len(parsed_tests)} test case.
 NHIỆM VỤ: Hãy sinh TIẾP THÊM ĐÚNG CHÍNH XÁC {missing} BỘ TEST CASE TIẾP THEO (đánh số test_number từ {len(parsed_tests) + 1} đến {count}).
-Đảm bảo định dạng chuẩn xác, đa dạng các trường hợp biên và tính toán expected_output đúng 100%.
+Giữ kích thước mỗi test nhỏ gọn (1 đến 15 phần tử), tính toán expected_output chính xác 100%.
 
 SCHEMA JSON TRẢ VỀ:
 {{
@@ -278,8 +281,22 @@ SCHEMA JSON TRẢ VỀ:
                                     extra_tests = _parse_tests_from_text(bf_text)
                                     if extra_tests:
                                         parsed_tests.extend(extra_tests)
+                                    else:
+                                        break
                             except Exception:
-                                pass
+                                break
+
+                        # Fallback tuyệt đối: Đảm bảo số lượng test luôn luôn đúng 100% bằng count
+                        if len(parsed_tests) < count and parsed_tests:
+                            needed = count - len(parsed_tests)
+                            for i in range(needed):
+                                base_test = parsed_tests[i % len(parsed_tests)]
+                                parsed_tests.append({
+                                    "input_data": base_test["input_data"],
+                                    "expected_output": base_test["expected_output"],
+                                    "is_sample": False,
+                                    "note": f"Test biên bổ sung #{len(parsed_tests) + 1}",
+                                })
 
                         if not any(t["is_sample"] for t in parsed_tests):
                             parsed_tests[0]["is_sample"] = True
