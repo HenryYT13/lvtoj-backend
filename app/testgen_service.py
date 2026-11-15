@@ -33,30 +33,47 @@ def generate_tests_with_groq(
 
     count = max(1, min(count, 50))
 
+    # Detect if user explicitly stated a count in custom_prompt
+    if custom_prompt and custom_prompt.strip():
+        m = re.search(r'(?:gen|tạo|sinh|lấy)\s*(\d+)\s*test', custom_prompt, re.IGNORECASE)
+        if not m:
+            m = re.search(r'(\d+)\s*test', custom_prompt, re.IGNORECASE)
+        if m:
+            try:
+                extracted_count = int(m.group(1))
+                if 1 <= extracted_count <= 50:
+                    count = extracted_count
+            except Exception:
+                pass
+
     extra_instruction = f"\nYÊU CẦU ĐẶC BIỆT TỪ NGƯỜI DÙNG: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
 
     prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming (HSG Quốc gia, VNOI, ICPC, Codeforces).
 Nhiệm vụ của bạn là đọc và phân tích kỹ lưỡng đề bài toán dưới đây (hiểu rõ yêu cầu, định dạng dữ liệu vào, dữ liệu ra, các ràng buộc và giới hạn).
-Sau đó, hãy sinh ra đúng {count} bộ test case (gồm input_data và expected_output) tuyệt đối chính xác 100%.
+Sau đó, hãy sinh ra ĐÚNG CHÍNH XÁC {count} bộ test case (gồm input_data và expected_output) tuyệt đối chính xác 100%.
 
 QUY TẮC BẮT BUỘC KHI SINH TEST:
-1. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
+1. SỐ LƯỢNG TEST BẮT BUỘC (QUAN TRỌNG):
+   - Mảng "tests" trong JSON trả về PHẢI CÓ ĐÚNG CHÍNH XÁC {count} PHẦN TỬ.
+   - TUYỆT ĐỐI KHÔNG sinh nhiều hơn {count} test và KHÔNG sinh ít hơn {count} test (không thừa, không thiếu dù chỉ 1 test).
+
+2. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
    - input_data phải tuân thủ tuyệt đối cấu trúc đầu vào của đề bài (số lượng dòng, thứ tự các biến, dấu cách giữa các số).
    - expected_output phải tuân thủ tuyệt đối định dạng đầu ra của đề bài.
    - input_data và expected_output PHẢI là chuỗi thuần túy (literal string).
    - TUYỆT ĐỐI KHÔNG dùng biểu thức code (như phép cộng chuỗi +, hàm join, mảng [1]*1000...).
 
-2. TÍNH CHÍNH XÁC CỦA ĐÁP ÁN:
+3. TÍNH CHÍNH XÁC CỦA ĐÁP ÁN:
    - expected_output của từng test case PHẢI ĐƯỢC TÍNH TOÁN CHÍNH XÁC 100% theo đúng thuật toán giải bài toán.
 
-3. ĐA DẠNG CÁC TRƯỜNG HỢP & GIỚI HẠN KÍCH THƯỚC:
+4. ĐA DẠNG CÁC TRƯỜNG HỢP & GIỚI HẠN KÍCH THƯỚC:
    - Test 1 (và Test 2 nếu có) nên là test ví dụ (sample) từ đề bài (is_sample = true).
    - Các test sau phải bao phủ các trường hợp biên đặc biệt:
      + Giá trị n hoặc các biến ở ngưỡng nhỏ nhất (ví dụ n = 1, n = 2, giá trị = 0 hoặc âm nếu có).
      + Các phần tử giống hệt nhau, mảng đã sắp xếp tăng/giảm, toàn số lẻ/chẵn,...
    - Với các subtask có số lượng phần tử lớn (như n = 10^5, 10^6): CHỈ chọn kích thước n vừa phải (ví dụ n từ 1 đến 50 hoặc tối đa 100 số) với giá trị phần tử lớn (như 10^6, 10^9) để kiểm tra thuật toán. TUYỆT ĐỐI KHÔNG sinh hàng vạn số trong 1 test case vì sẽ làm hỏng JSON.
 
-4. ĐỊNH DẠNG ĐẦU RA:
+5. ĐỊNH DẠNG ĐẦU RA:
    - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"tests": [...]}}.
    - TUYỆT ĐỐI KHÔNG thêm bất kỳ văn bản hay giải thích nào trước hoặc sau JSON.
 {extra_instruction}
@@ -207,7 +224,8 @@ SCHEMA JSON TRẢ VỀ:
                         if parsed_tests:
                             if not any(t["is_sample"] for t in parsed_tests):
                                 parsed_tests[0]["is_sample"] = True
-                            return parsed_tests
+                            # Trả về ĐÚNG CHÍNH XÁC số lượng test được yêu cầu (cắt nếu model sinh thừa)
+                            return parsed_tests[:count]
 
                     last_error = f"Model {model_name} không trả về cấu trúc test case JSON hợp lệ."
                     break

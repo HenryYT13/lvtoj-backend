@@ -437,9 +437,10 @@ async def generate_tests_for_problem(
             custom_prompt=req.custom_prompt,
             api_key=req.api_key or None,
         )
+        final_tests = tests[:req.count]
         return {
-            "count": len(tests),
-            "tests": tests,
+            "count": len(final_tests),
+            "tests": final_tests,
         }
     except ValueError as e:
         raise HTTPException(400, str(e))
