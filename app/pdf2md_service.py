@@ -514,8 +514,7 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
                 p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
             return probs
     except Exception as e:
-        print(f"Lỗi khi gọi Groq API ({e}), chuyển sang chế độ phân tích offline...")
-        return split_problems_heuristic(full_text)
+        raise RuntimeError(f"Lỗi khi gọi Groq API: {e}") from e
 
 
 def convert_pdf_to_markdown_files(
@@ -532,16 +531,13 @@ def convert_pdf_to_markdown_files(
 
     os.makedirs(output_dir, exist_ok=True)
 
-    # Use Groq if an API key is provided or available in the environment.
+    # Groq is required for PDF extraction; there is no offline fallback.
     key = api_key or os.getenv("GROQ_API_KEY")
-    if key:
-        print("Đang phân tích PDF bằng Groq AI...")
-        problems = extract_pdf_with_groq(pdf_path, key)
-    else:
-        print("Đang phân tích PDF bằng bộ trích xuất Offline (Markdown + KaTeX LaTeX)...")
-        reader = pypdf.PdfReader(pdf_path)
-        full_text = "\n".join([p.extract_text() for p in reader.pages])
-        problems = split_problems_heuristic(full_text)
+    if not key:
+        raise ValueError("Thiếu GROQ_API_KEY. Hãy cấu hình GROQ_API_KEY trên server hoặc nhập API key khi tải PDF.")
+
+    print("Đang phân tích PDF bằng Groq AI...")
+    problems = extract_pdf_with_groq(pdf_path, key)
 
     saved_files = []
     for p in problems:
