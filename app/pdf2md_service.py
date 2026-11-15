@@ -477,7 +477,9 @@ Nhiệm vụ của bạn:
    - Định dạng rõ ràng các mục: `#### Yêu cầu`, `#### Dữ liệu vào`, `#### Kết quả`, `#### Ví dụ`, `#### Giới hạn`.
    - Giữ nguyên toàn bộ nội dung, độ chính xác của đề bài, không được tóm tắt.
 
-Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON):
+LƯU Ý QUAN TRỌNG:
+- Đây là tác vụ trích xuất và định dạng văn bản sang Markdown KaTeX. KHÔNG GIẢI bài toán, KHÔNG suy nghĩ lời giải hay thuật toán.
+- Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm bất kỳ chữ gì ngoài JSON, không thêm markdown code blocks):
 {
   "problems": [
     {
@@ -489,96 +491,129 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
     }
   ]
 }
-
-LƯU Ý QUAN TRỌNG:
-- Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema trên. Tuyệt đối không thêm lời dẫn, giải thích hay markdown code blocks ngoài JSON.
 - Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\frac, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
     url = "https://api.groq.com/openai/v1/chat/completions"
-    payload = {
-        "model": os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b",
-        "messages": [
-            {
-                "role": "user",
-                "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
-            }
-        ],
-        "temperature": 0.1,
-        "max_tokens": 8192,
-    }
+    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-120b"
+    models_to_try = [
+        configured_model,
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+    ]
+    candidates = []
+    for m in models_to_try:
+        if m and m not in candidates:
+            candidates.append(m)
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        },
-    )
+    last_error = "Không có kết quả từ các model"
+    for model_name in candidates:
+        payload = {
+            "model": model_name,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
+                }
+            ],
+            "temperature": 0.1,
+        }
+        if "gpt-oss" in model_name:
+            payload["reasoning_effort"] = "low"
+            if model_name != "openai/gpt-oss-20b":
+                payload["max_tokens"] = 16384
+        else:
+            payload["max_tokens"] = 16384
 
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            choice = data["choices"][0]
-            text_response = choice.get("message", {}).get("content") or ""
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            },
+        )
 
-            cleaned = text_response.strip()
-            if cleaned.startswith("```"):
-                lines = cleaned.splitlines()
-                if lines and lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].startswith("```"):
-                    lines = lines[:-1]
-                cleaned = "\n".join(lines).strip()
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                choice = data["choices"][0]
+                text_response = choice.get("message", {}).get("content") or ""
+                if not text_response.strip() and choice.get("message", {}).get("reasoning"):
+                    text_response = choice["message"]["reasoning"]
 
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                cleaned = cleaned[start : end + 1]
+                cleaned = text_response.strip()
+                if not cleaned:
+                    print(f"Model {model_name} trả về nội dung rỗng, chuyển sang model dự phòng...")
+                    continue
 
-            result = None
-            try:
-                result = json.loads(cleaned)
-            except Exception:
-                pass
+                if cleaned.startswith("```"):
+                    lines = cleaned.splitlines()
+                    if lines and lines[0].startswith("```"):
+                        lines = lines[1:]
+                    if lines and lines[-1].startswith("```"):
+                        lines = lines[:-1]
+                    cleaned = "\n".join(lines).strip()
 
-            if result is None:
-                # Repair unescaped LaTeX backslashes before letters (e.g. \le, \ge, \frac, \times)
-                repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    cleaned = cleaned[start : end + 1]
+
+                result = None
                 try:
-                    result = json.loads(repaired)
+                    result = json.loads(cleaned)
                 except Exception:
                     pass
 
-            if result is None:
-                # Repair all backslashes that are not followed by valid JSON escape chars
-                repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
-                try:
-                    result = json.loads(repaired2)
-                except Exception as ex:
-                    raise ValueError(f"Groq API không trả về đúng định dạng JSON: {cleaned[:300]}") from ex
+                if result is None:
+                    # Repair unescaped LaTeX backslashes before letters (e.g. \le, \ge, \frac, \times)
+                    repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                    try:
+                        result = json.loads(repaired)
+                    except Exception:
+                        pass
 
-            if isinstance(result, dict):
-                probs = result.get("problems", [])
-            elif isinstance(result, list):
-                probs = result
-            else:
-                probs = []
+                if result is None:
+                    # Repair all backslashes that are not followed by valid JSON escape chars
+                    repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
+                    try:
+                        result = json.loads(repaired2)
+                    except Exception:
+                        pass
 
-            for p in probs:
-                p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
-            return probs
-    except urllib.error.HTTPError as e:
-        error_body = ""
-        try:
-            error_body = e.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        raise RuntimeError(f"Lỗi khi gọi Groq API (HTTP {e.code}): {error_body or e.reason}") from e
-    except Exception as e:
-        raise RuntimeError(f"Lỗi khi gọi Groq API: {e}") from e
+                if not result:
+                    print(f"Model {model_name} trả về chuỗi không parse được JSON ({cleaned[:120]}), thử model tiếp...")
+                    continue
+
+                if isinstance(result, dict):
+                    probs = result.get("problems", [])
+                elif isinstance(result, list):
+                    probs = result
+                else:
+                    probs = []
+
+                if probs:
+                    for p in probs:
+                        p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
+                    return probs
+        except urllib.error.HTTPError as e:
+            error_body = ""
+            try:
+                error_body = e.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            print(f"Lỗi khi gọi Groq model {model_name} (HTTP {e.code}): {error_body or e.reason}, thử model tiếp theo...")
+            last_error = f"Model {model_name} (HTTP {e.code}): {error_body or e.reason}"
+            continue
+        except Exception as e:
+            print(f"Lỗi khi gọi Groq model {model_name}: {e}, thử model tiếp theo...")
+            last_error = f"Model {model_name}: {str(e)}"
+            continue
+
+    raise RuntimeError(f"Lỗi khi gọi Groq API: {last_error}")
 
 
 def convert_pdf_to_markdown_files(
