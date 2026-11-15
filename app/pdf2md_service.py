@@ -446,9 +446,6 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
 
 def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
     """Call Groq's OpenAI-compatible API to parse extracted contest PDF text."""
-    with open(pdf_path, "rb") as f:
-        pdf_bytes = f.read()
-
     reader = pypdf.PdfReader(pdf_path)
     full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
     if not full_text.strip():
@@ -501,18 +498,55 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        },
     )
 
     try:
         with urllib.request.urlopen(req, timeout=90) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            text_response = data["choices"][0]["message"]["content"]
-            result = json.loads(text_response)
-            probs = result.get("problems", [])
+            choice = data["choices"][0]
+            text_response = choice.get("message", {}).get("content") or ""
+
+            cleaned = text_response.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if lines and lines[0].startswith("```"):
+                    lines = lines[1:]
+                if lines and lines[-1].startswith("```"):
+                    lines = lines[:-1]
+                cleaned = "\n".join(lines).strip()
+
+            try:
+                result = json.loads(cleaned)
+            except Exception:
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if start != -1 and end != -1 and end > start:
+                    result = json.loads(cleaned[start : end + 1])
+                else:
+                    raise ValueError(f"Groq API không trả về đúng định dạng JSON: {cleaned[:300]}")
+
+            if isinstance(result, dict):
+                probs = result.get("problems", [])
+            elif isinstance(result, list):
+                probs = result
+            else:
+                probs = []
+
             for p in probs:
                 p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p.get("io_filename", ""))
             return probs
+    except urllib.error.HTTPError as e:
+        error_body = ""
+        try:
+            error_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"Lỗi khi gọi Groq API (HTTP {e.code}): {error_body or e.reason}") from e
     except Exception as e:
         raise RuntimeError(f"Lỗi khi gọi Groq API: {e}") from e
 
