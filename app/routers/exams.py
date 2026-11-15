@@ -202,7 +202,7 @@ def list_exams(
     if year and year > 0:
         stmt = stmt.where(Exam.year == year)
 
-    all_exams = db.scalars(stmt.unique()).all()
+    all_exams = db.scalars(stmt).unique().all()
 
     user_scores = _get_user_problem_scores(db, user.id) if user else {}
 
@@ -274,7 +274,7 @@ def get_exam(
     else:
         stmt = stmt.where(Exam.code == id_or_code)
 
-    exam = db.scalar(stmt.unique())
+    exam = db.scalars(stmt).unique().first()
     if not exam:
         raise HTTPException(status_code=404, detail="Không tìm thấy đề thi này.")
 
