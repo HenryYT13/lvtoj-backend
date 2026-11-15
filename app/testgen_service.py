@@ -43,17 +43,22 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
 1. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
    - input_data phải tuân thủ tuyệt đối cấu trúc đầu vào của đề bài (số lượng dòng, thứ tự các biến, dấu cách giữa các số).
    - expected_output phải tuân thủ tuyệt đối định dạng đầu ra của đề bài.
-   - Không được thêm văn bản giải thích hoặc ký tự lạ vào bên trong input_data hoặc expected_output.
+   - input_data và expected_output PHẢI là chuỗi thuần túy (literal string).
+   - TUYỆT ĐỐI KHÔNG dùng biểu thức code (như phép cộng chuỗi +, hàm join, mảng [1]*1000...).
 
 2. TÍNH CHÍNH XÁC CỦA ĐÁP ÁN:
    - expected_output của từng test case PHẢI ĐƯỢC TÍNH TOÁN CHÍNH XÁC 100% theo đúng thuật toán giải bài toán.
 
-3. ĐA DẠNG CÁC TRƯỜNG HỢP (EDGE CASES & SUBTASKS):
+3. ĐA DẠNG CÁC TRƯỜNG HỢP & GIỚI HẠN KÍCH THƯỚC:
    - Test 1 (và Test 2 nếu có) nên là test ví dụ (sample) từ đề bài (is_sample = true).
    - Các test sau phải bao phủ các trường hợp biên đặc biệt:
      + Giá trị n hoặc các biến ở ngưỡng nhỏ nhất (ví dụ n = 1, n = 2, giá trị = 0 hoặc âm nếu có).
      + Các phần tử giống hệt nhau, mảng đã sắp xếp tăng/giảm, toàn số lẻ/chẵn,...
-     + Test có kích thước nhỏ và vừa nằm trong các subtask của đề bài.
+   - Với các subtask có số lượng phần tử lớn (như n = 10^5, 10^6): CHỈ chọn kích thước n vừa phải (ví dụ n từ 1 đến 50 hoặc tối đa 100 số) với giá trị phần tử lớn (như 10^6, 10^9) để kiểm tra thuật toán. TUYỆT ĐỐI KHÔNG sinh hàng vạn số trong 1 test case vì sẽ làm hỏng JSON.
+
+4. ĐỊNH DẠNG ĐẦU RA:
+   - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"tests": [...]}}.
+   - TUYỆT ĐỐI KHÔNG thêm bất kỳ văn bản hay giải thích nào trước hoặc sau JSON.
 {extra_instruction}
 
 ĐỀ BÀI:
@@ -62,12 +67,11 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
 ---
 
 SCHEMA JSON TRẢ VỀ:
-Trả về DUY NHẤT một đối tượng JSON hợp lệ theo định dạng sau (không thêm bất kỳ văn bản nào ngoài JSON):
 {{
   "tests": [
     {{
-      "input_data": "3\\n1 2 3",
-      "expected_output": "1",
+      "input_data": "7\\n3 6 8 5 3 5 7",
+      "expected_output": "6",
       "is_sample": true,
       "note": "Test ví dụ mẫu trong đề"
     }},
@@ -148,53 +152,65 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo định dạng 
                         cleaned = cleaned[start : end + 1]
 
                     result = None
-                    try:
-                        result = json.loads(cleaned)
-                    except Exception:
-                        pass
-
-                    if result is None:
-                        # Repair unescaped backslashes
-                        repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                    for cand in [
+                        cleaned,
+                        re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned),
+                        re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned),
+                    ]:
                         try:
-                            result = json.loads(repaired)
+                            result = json.loads(cand, strict=False)
+                            if result:
+                                break
                         except Exception:
                             pass
 
-                    if result is None:
-                        repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
-                        try:
-                            result = json.loads(repaired2)
-                        except Exception:
-                            pass
-
-                    if not result:
-                        break
-
+                    raw_tests = []
                     if isinstance(result, dict):
                         raw_tests = result.get("tests", [])
                     elif isinstance(result, list):
                         raw_tests = result
-                    else:
-                        raw_tests = []
+
+                    # Fallback regex extractor if direct JSON parse didn't get tests
+                    if not raw_tests:
+                        obj_pattern = re.compile(
+                            r"\{\s*\"input_data\"\s*:\s*(\"(?:\\.|[^\"])*\")\s*,\s*\"expected_output\"\s*:\s*(\"(?:\\.|[^\"])*\")(?:[^{}]*?\"is_sample\"\s*:\s*(true|false))?(?:[^{}]*?\"note\"\s*:\s*(\"(?:\\.|[^\"])*\"))?\s*\}",
+                            re.DOTALL,
+                        )
+                        for m in obj_pattern.finditer(cleaned):
+                            try:
+                                inp = json.loads(m.group(1), strict=False)
+                                out = json.loads(m.group(2), strict=False)
+                                is_samp = m.group(3) == "true" if m.group(3) else False
+                                note = json.loads(m.group(4), strict=False) if m.group(4) else ""
+                                raw_tests.append({
+                                    "input_data": inp,
+                                    "expected_output": out,
+                                    "is_sample": is_samp,
+                                    "note": note,
+                                })
+                            except Exception:
+                                pass
 
                     if raw_tests:
                         parsed_tests = []
                         for t in raw_tests:
                             inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
                             out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
-                            parsed_tests.append({
-                                "input_data": inp,
-                                "expected_output": out,
-                                "is_sample": bool(t.get("is_sample", False)),
-                                "note": str(t.get("note", "")).strip(),
-                            })
+                            if inp or out:
+                                parsed_tests.append({
+                                    "input_data": inp,
+                                    "expected_output": out,
+                                    "is_sample": bool(t.get("is_sample", False)),
+                                    "note": str(t.get("note", "")).strip(),
+                                })
 
-                        # Ensure at least first test is marked sample if none are
-                        if parsed_tests and not any(t["is_sample"] for t in parsed_tests):
-                            parsed_tests[0]["is_sample"] = True
+                        if parsed_tests:
+                            if not any(t["is_sample"] for t in parsed_tests):
+                                parsed_tests[0]["is_sample"] = True
+                            return parsed_tests
 
-                        return parsed_tests
+                    last_error = f"Model {model_name} không trả về cấu trúc test case JSON hợp lệ."
+                    break
             except urllib.error.HTTPError as e:
                 error_body = ""
                 try:
