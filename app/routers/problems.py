@@ -1,7 +1,7 @@
 import os
 import random
 import tempfile
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy import func, or_, select
@@ -30,8 +30,15 @@ from ..themis_importer import import_themis_contest_db, inspect_themis_directory
 router = APIRouter(prefix="/api/problems", tags=["problems"])
 
 
-def _get(db: Session, pid: int) -> Problem:
-    p = db.get(Problem, pid)
+def _get(db: Session, pid: Union[int, str]) -> Problem:
+    pid_str = str(pid).strip()
+    p = None
+    if pid_str.isdigit():
+        p = db.get(Problem, int(pid_str))
+    if not p:
+        p = db.scalar(select(Problem).where(Problem.code == pid_str))
+    if not p:
+        p = db.scalar(select(Problem).where(Problem.code.ilike(pid_str)))
     if not p:
         raise HTTPException(404, "Problem not found")
     return p
@@ -219,7 +226,7 @@ def get_random_problem(
 
 @router.get("/{pid}", response_model=ProblemOut)
 def get_problem(
-    pid: int,
+    pid: str,
     contest_id: Optional[int] = None,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
@@ -245,7 +252,7 @@ def get_problem_by_code(
 
 @router.get("/{pid}/judge-tests", response_model=List[TestCaseOut])
 def judge_tests(
-    pid: int,
+    pid: str,
     contest_id: Optional[int] = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -272,7 +279,7 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
 
 
 @router.put("/{pid}", response_model=ProblemOut)
-def update_problem(pid: int, body: ProblemUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     p = _get(db, pid)
     data = body.model_dump(exclude_unset=True)
     if "code" in data and data["code"] != p.code and db.scalar(select(Problem).where(Problem.code == data["code"])):
@@ -287,19 +294,20 @@ def update_problem(pid: int, body: ProblemUpdate, db: Session = Depends(get_db),
 
 
 @router.delete("/{pid}", status_code=204)
-def delete_problem(pid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    db.delete(_get(db, pid))
+def delete_problem(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    db.delete(p)
     db.commit()
     return Response(status_code=204)
 
 
 @router.get("/{pid}/tests", response_model=List[TestCaseOut])
-def list_tests(pid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def list_tests(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     return _get(db, pid).test_cases
 
 
 @router.put("/{pid}/tests", response_model=List[TestCaseOut])
-def replace_tests(pid: int, body: List[TestCaseCreate], db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def replace_tests(pid: str, body: List[TestCaseCreate], db: Session = Depends(get_db), _: User = Depends(require_admin)):
     p = _get(db, pid)
     p.test_cases = [TestCase(**tc.model_dump()) for tc in body]
     db.commit()
@@ -308,18 +316,19 @@ def replace_tests(pid: int, body: List[TestCaseCreate], db: Session = Depends(ge
 
 
 @router.post("/{pid}/tests", response_model=TestCaseOut, status_code=201)
-def add_test(pid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    _get(db, pid)
-    tc = TestCase(problem_id=pid, **body.model_dump())
+def add_test(pid: str, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    tc = TestCase(problem_id=p.id, **body.model_dump())
     db.add(tc)
     db.commit()
     return tc
 
 
 @router.put("/{pid}/tests/{tid}", response_model=TestCaseOut)
-def update_test(pid: int, tid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def update_test(pid: str, tid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
     tc = db.get(TestCase, tid)
-    if not tc or tc.problem_id != pid:
+    if not tc or tc.problem_id != p.id:
         raise HTTPException(404, "Test case not found")
     for k, v in body.model_dump().items():
         setattr(tc, k, v)
@@ -328,9 +337,10 @@ def update_test(pid: int, tid: int, body: TestCaseCreate, db: Session = Depends(
 
 
 @router.delete("/{pid}/tests/{tid}", status_code=204)
-def delete_test(pid: int, tid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def delete_test(pid: str, tid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
     tc = db.get(TestCase, tid)
-    if not tc or tc.problem_id != pid:
+    if not tc or tc.problem_id != p.id:
         raise HTTPException(404, "Test case not found")
     db.delete(tc)
     db.commit()
