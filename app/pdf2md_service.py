@@ -387,19 +387,19 @@ def normalize_io_slug(val: Optional[str], default_code: str = "") -> str:
 
 def extract_exam_info_heuristic(full_text: str) -> Dict:
     """Extract contest title, category (đợt thi: HSG, TS10, etc.), year (năm thi), and organizer from contest text."""
-    header = full_text[:1500]
+    header = full_text[:2500]
     header_lower = header.lower()
 
     # 1. Year (năm thi)
-    year = 2026
+    year = 2025
     m_year = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", header)
     if m_year:
         y1, y2 = int(m_year.group(1)), int(m_year.group(2))
-        # Kỳ thi TS10 tổ chức vào mùa hè năm y1 (VD: năm học 2026-2027 -> thi 2026)
-        if any(k in header_lower for k in ["tuyển sinh", "vào lớp 10", "ts10"]):
-            year = y1
+        # Với năm học Y1 - Y2 (VD: 2024 - 2025), kỳ thi diễn ra vào năm kết thúc Y2 (2025)
+        if y2 - y1 == 1 and y2 <= 2035:
+            year = y2
         else:
-            year = y2 if y2 - y1 == 1 and y2 <= 2030 else y1
+            year = y1
     else:
         m_single = re.search(r"năm\s*(?:học\s*)?(20\d\d)", header, re.I)
         if m_single:
@@ -559,6 +559,13 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
 
 def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     """Post-process markdown from Groq or the heuristic parser to follow CP standards."""
+    if not md:
+        return ""
+
+    # 0. Unescape literal escaped newlines and tabs from JSON/LLM output
+    if "\\n" in md:
+        md = md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
@@ -673,17 +680,35 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 15. Isolated single equality: e.g. K = 2, K = 3
     md = re.sub(r"(?<!\$)\b([A-Z])\s*=\s*(\d+)\b(?!\$)", r"$\1 = \2$", md)
 
-    # 16. Chains with commas like 1\le m, n\le 100 or 100 < m, n \le 1000
+    # 16. Chains with commas like 1\le m, n\le 100 or 1 \le r, a, b \le 10^3
     def _wrap_comma_chain(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
             return m.group(0)
-        return f"${m.group(0).strip()}$"
+        s = m.group(0).strip().replace("<=", r"\le ").replace(">=", r"\ge ")
+        s = re.sub(r"10\^(\d+)", r"10^{\1}", s)
+        return f"${s}$"
 
     pattern_comma_chain = re.compile(
-        r"(?<!\$)\b(\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:\\le|\\ge|<|>|<=|>=)\s*([a-zA-Z]),\s*([a-zA-Z])\s*(?:\\le|\\ge|<|>|<=|>=)\s*(\d+|[a-zA-Z])(?!\$)"
+        r"(?<!\$)\b(\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:\\le|\\ge|<|>|<=|>=)\s*([a-zA-Z](?:\s*,\s*[a-zA-Z])+)\s*(?:\\le|\\ge|<|>|<=|>=)\s*(\d+(?:\^\{?\d+\}?)?|[a-zA-Z])(?!\$)"
     )
     md = pattern_comma_chain.sub(_wrap_comma_chain, md)
+
+    # 16b. Mathematical inequalities in bullet lists under Giới hạn:
+    # e.g. - 1 \le r, a, b \le 10^3. or - r, a, b \le 10^3 or - n \le 10^6
+    def _wrap_bullet_constraint(m):
+        prefix = m.group(1)
+        expr = m.group(2).strip()
+        suffix = m.group(3)
+        expr = expr.replace("<=", r"\le ").replace(">=", r"\ge ")
+        expr = re.sub(r"10\^(\d+)", r"10^{\1}", expr)
+        return f"{prefix}${expr}${suffix}"
+
+    md = re.sub(
+        r"(?m)^(\s*-\s+)(?!\$)([a-zA-Z0-9_,\s\^\{\}\\\+\-\*\/<>=]+(?:\\le|\\ge|<=|>=|<|>)[a-zA-Z0-9_,\s\^\{\}\\\+\-\*\/<>=]+)([\.;]?\s*)$",
+        _wrap_bullet_constraint,
+        md,
+    )
 
     # 17. Single variables in common Vietnamese CP phrases
     md = re.sub(r"(?i)\bchứa\s+(số\s+nguyên\s+dương\s+)?n\b", r"chứa \1$n$", md)
@@ -804,7 +829,7 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM THI):
 1. Thông tin kỳ thi (exam_info):
    - Đọc kỹ phần tiêu đề / mở đầu của đề thi trong PDF để trích xuất:
-     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2026", "HSG12 Bắc Ninh 2026", "Chọn ĐTQG Đà Nẵng 2026").
+     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025", "HSG12 Bắc Ninh 2025", "Chọn ĐTQG Đà Nẵng 2025").
      + "category": Đợt thi chuẩn, BẮT BUỘC chọn 1 trong các giá trị:
        "Tuyển sinh 10 Chuyên" (nếu là thi tuyển sinh vào lớp 10 chuyên Tin, TS10)
        "HSG THPT" (nếu là thi HSG cấp tỉnh/thành phố lớp 10, 11, 12 THPT)
@@ -816,7 +841,12 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
        "Olympic 30/4" (nếu là Olympic 30/4)
        "Tin học trẻ" (nếu là Tin học trẻ)
        "Khác"
-     + "year": Năm thi (số nguyên, ví dụ: 2026, 2025...). Nếu ghi "Năm học 2026 - 2027" thì lấy 2026; "Năm học 2025 - 2026" thì lấy 2026.
+     + "year": Năm thi (số nguyên, ví dụ: 2025, 2024, 2023...).
+       QUY TẮC BẮT BUỘC VỀ NĂM THI:
+       - Nếu đề ghi "Năm học 2024 - 2025" (hoặc 2024-2025) -> BẮT BUỘC lấy năm kết thúc là 2025.
+       - Nếu đề ghi "Năm học 2023 - 2024" (hoặc 2023-2024) -> BẮT BUỘC lấy năm kết thúc là 2024.
+       - Nếu đề ghi "Năm học 2025 - 2026" (hoặc 2025-2026) -> lấy 2026.
+       - TUYỆT ĐỐI KHÔNG tự suy diễn năm 2026 khi văn bản đề thi ghi năm học 2024-2025. Chỉ lấy năm có trong đề.
      + "organizer": Tỉnh / Nơi tổ chức (ví dụ: "Bắc Ninh", "Quảng Ninh", "Hải Phòng", "Hà Nội", "Toàn quốc"...).
      + "scope": Phạm vi thí sinh (ví dụ: "Bắc Ninh", "Toàn quốc"...).
 
@@ -824,17 +854,17 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
    - "code": Mã bài viết hoa không dấu (ví dụ: "CAPSO", "TRANH", "THUONG").
    - "io_filename": Tên file không có đuôi .INP/.OUT, BẮT BUỘC VIẾT HOA TOÀN BỘ (ví dụ: "CAPSO", "TRANH", "THUONG").
    - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
-   - "year": Năm thi của đề (ví dụ: 2026).
+   - "year": Năm thi của đề (ví dụ: 2025).
    - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
-   - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2026, Bắc Ninh, TS10").
+   - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2025, Bắc Ninh, HSG").
 
 QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
 Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
 {
   "exam_info": {
-    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2026",
+    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025",
     "category": "Tuyển sinh 10 Chuyên",
-    "year": 2026,
+    "year": 2025,
     "organizer": "Bắc Ninh",
     "scope": "Bắc Ninh"
   },
@@ -845,8 +875,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
       "io_filename": "CAPSO",
       "difficulty": "easy",
       "category": "Tuyển sinh 10 Chuyên",
-      "year": 2026,
-      "tags": "2026, Bắc Ninh, TS10",
+      "year": 2025,
+      "tags": "2025, Bắc Ninh, TS10",
       "points": 30.0,
       "markdown": "### Bài 1 (3 điểm). Cặp số đặc biệt\\n\\n..."
     }
@@ -926,8 +956,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                     pass
 
                 if result is None:
-                    # Repair unescaped LaTeX backslashes before letters (e.g. \le, \ge, \frac, \times)
-                    repaired = re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", cleaned)
+                    # Repair unescaped LaTeX backslashes that are not valid JSON escape sequences (\", \\, \/, \b, \f, \n, \r, \t, \uXXXX)
+                    repaired = re.sub(r'\\(?![\\"/bfnrt]|u[0-9a-fA-F]{4})', r"\\\\", cleaned)
                     try:
                         result = json.loads(repaired)
                     except Exception:
@@ -935,7 +965,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 
                 if result is None:
                     # Repair all backslashes that are not followed by valid JSON escape chars
-                    repaired2 = re.sub(r"\\(?![/\"\\])", r"\\\\", cleaned)
+                    repaired2 = re.sub(r'\\(?![\\"/bfnrt])', r"\\\\", cleaned)
                     try:
                         result = json.loads(repaired2)
                     except Exception:
@@ -957,15 +987,33 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 
                 if probs:
                     heur = extract_exam_info_heuristic(full_text)
+                    groq_year = exam_info_raw.get("year")
+                    actual_year = None
+                    if groq_year:
+                        try:
+                            gy = int(groq_year)
+                            # Only accept Groq's year if it actually appears in full_text
+                            if str(gy) in full_text:
+                                actual_year = gy
+                        except Exception:
+                            pass
+                    if not actual_year:
+                        actual_year = heur["year"]
+
                     exam_info = {
                         "title": exam_info_raw.get("title") or heur["title"],
                         "category": exam_info_raw.get("category") or heur["category"],
-                        "year": int(exam_info_raw.get("year") or heur["year"]),
+                        "year": actual_year,
                         "organizer": exam_info_raw.get("organizer") or heur["organizer"],
                         "scope": exam_info_raw.get("scope") or heur["scope"],
                     }
 
                     for p in probs:
+                        # Unescape literal "\n" if present from JSON serialization
+                        raw_md = str(p.get("markdown", "") or "")
+                        if "\\n" in raw_md:
+                            raw_md = raw_md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+
                         c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
                         diff = str(p.get("difficulty", "easy")).lower().strip()
                         if diff not in ["easy", "medium", "hard"]:
@@ -974,7 +1022,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                         if not cat or cat in ["Chưa phân loại", "Toán học", "Mảng & Chuỗi", "Quy hoạch động"]:
                             cat = exam_info["category"]
 
-                        yr = int(p.get("year") or exam_info["year"])
+                        yr = actual_year
 
                         p["code"] = c
                         p["difficulty"] = diff
@@ -982,7 +1030,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                         p["year"] = yr
                         p["tags"] = f"{yr}, {exam_info['organizer']}, {cat}"
                         p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
-                        p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p["io_filename"])
+                        p["markdown"] = sanitize_markdown_output(raw_md, p["io_filename"])
 
                     return {
                         "exam_info": exam_info,
@@ -1037,7 +1085,7 @@ def convert_pdf_to_markdown_files(
         exam_info = {
             "title": "Đề thi mới",
             "category": "HSG THPT",
-            "year": 2026,
+            "year": 2025,
             "organizer": "Toàn quốc",
             "scope": "Toàn quốc",
         }
@@ -1058,8 +1106,8 @@ def convert_pdf_to_markdown_files(
             "io_filename": io_name,
             "difficulty": p.get("difficulty", "easy"),
             "category": p.get("category", exam_info.get("category", "HSG THPT")),
-            "year": int(p.get("year") or exam_info.get("year") or 2026),
-            "tags": p.get("tags", f"{exam_info.get('year', 2026)}, {exam_info.get('organizer', 'Toàn quốc')}"),
+            "year": int(p.get("year") or exam_info.get("year") or 2025),
+            "tags": p.get("tags", f"{exam_info.get('year', 2025)}, {exam_info.get('organizer', 'Toàn quốc')}"),
             "points": p.get("points", 100.0),
             "filename": filename,
             "filepath": filepath,
