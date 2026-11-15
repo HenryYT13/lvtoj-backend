@@ -34,20 +34,41 @@ POWERS_OF_10 = [18, 15, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2]
 
 
 def clean_pdf_noise(text: str) -> str:
-    """Remove header/footer artifacts, page numbers, and teacher signatures."""
+    """Remove header/footer artifacts, page numbers, and contest meta lines."""
     lines = text.split("\n")
     cleaned = []
     for line in lines:
         stripped = line.strip()
+        # Drop standalone page numbers e.g. "1", "2", "3", "4"
+        if re.search(r"^\d{1,3}$", stripped):
+            continue
         # Drop page numbers e.g. "Trang 1/4", "Trang 1 / 6", "Page 2"
         if re.search(r"^(?:Trang|Page)\s*\d+\s*(?:/\s*\d+)?\s*$", stripped, re.I):
             continue
-        # Drop common watermark footers e.g. "* Đề gõ lại bởi...", "---HẾT---", "ĐỀ CHÍNH THỨC"
+        # Drop running contest headers / footers
+        if re.search(r"^Môn\s*thi:\s*.*", stripped, re.I):
+            continue
+        if re.search(r"^KỲ\s*THI\s*TUYỂN\s*SINH.*", stripped, re.I):
+            continue
+        if re.search(r"^SỞ\s*GIÁO\s*DỤC\s*VÀ\s*ĐÀO\s*TẠO.*", stripped, re.I):
+            continue
+        if re.search(r"^ĐỀ\s*(?:THI\s*)?CHÍNH\s*THỨC.*", stripped, re.I):
+            continue
+        if re.search(r"^NĂM\s*HỌC\s*20\d\d.*", stripped, re.I):
+            continue
+        if re.search(r"^Thời\s*gian\s*làm\s*bài:.*", stripped, re.I):
+            continue
+        if re.search(r"^\(Đề\s*thi\s*này\s*có\s*\d+\s*trang\)", stripped, re.I):
+            continue
+        if re.search(r"^Họ,\s*tên\s*thí\s*sinh:.*", stripped, re.I):
+            continue
+        if re.search(r"^Thí\s*sinh\s*không\s*được\s*sử\s*dụng\s*tài\s*liệu.*", stripped, re.I):
+            continue
+        if re.search(r"^Giám\s*thị\s*không\s*giải\s*thích\s*gì\s*thêm.*", stripped, re.I):
+            continue
         if re.search(r"^\*\s*Đề gõ lại bởi", stripped, re.I):
             continue
         if re.search(r"^[-–—]{2,}\s*(?:HẾT|HET)\s*[-–—]{2,}$", stripped, re.I):
-            continue
-        if re.search(r"^ĐỀ\s*(?:THI\s*)?CHÍNH\s*THỨC\s*$", stripped, re.I):
             continue
         cleaned.append(line)
     return "\n".join(cleaned)
@@ -422,9 +443,22 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
-    # 2. Normalize common spaced subscripts emitted by PDF extraction / LLMs.
+    # 2. Fix literal \n or \\n inside markdown table cells
+    table_lines = []
+    for line in md.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            line = re.sub(r"(?<!\\)\\n", "<br>", line)
+            line = line.replace(r"\n", "<br>")
+        table_lines.append(line)
+    md = "\n".join(table_lines)
+
+    # 3. Remove duplicate "Ví dụ:" right below "#### Ví dụ"
+    md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
+
+    # 4. Normalize common spaced subscripts emitted by PDF extraction / LLMs.
     sequence_pattern = re.compile(
-        r"(?i)(?P<lead>\s*)\$?\s*a\s*1\s*\$?\s*,\s*\$?\s*a\s*2\s*\$?\s*,\s*(?:\\dots|\.\.\.)\s*,\s*\$?\s*a\s*n\s*\$?(?P<trail>\s*)"
+        r"(?i)(?P<lead>\s*)\$?\s*a_?\s*1\s*\$?\s*,\s*\$?\s*a_?\s*2\s*\$?\s*,\s*(?:\\dots|\.\.\.)\s*,\s*\$?\s*a_?\s*n\s*\$?(?P<trail>\s*)"
     )
     sequences = []
     md = sequence_pattern.sub(
@@ -434,20 +468,35 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         ),
         md,
     )
-    # Fix isolated forms both inside and outside existing math delimiters, e.g. "$a 1$".
+    # Fix isolated forms both inside and outside existing math delimiters
     md = re.sub(r"(?i)\ba\s+n\b", r"a_n", md)
     md = re.sub(r"(?i)\ba\s+(\d+)\b", r"a_\1", md)
-    md = re.sub(r"(?<![$\\w])a_(n|\d+)(?![$\\w])", r"$a_\1$", md)
+    md = re.sub(r"(?<![$\\w])a_([1-9]\d*|n|i|j|k)(?![$\\w])", r"$a_\1$", md)
     md = re.sub(r"(\$a_\d+\$)(?=\S)", r"\1 ", md)
     for index, sequence in enumerate(sequences):
         md = md.replace(f"__ARRAY_SEQUENCE_{index}__", sequence)
+
+    # 5. Fix math expressions and inequalities
+    md = re.sub(r"(?<!\$)\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)(?!\$)", r"$\1 \2 \3$", md)
+    md = re.sub(r"(?<!\$)\b([0-9a-zA-Z_]+)\s*(<=|<|\\le|\\ge|>=)\s*([0-9a-zA-Z_]+)\s*(<=|<|\\le|\\ge|>=)\s*([0-9a-zA-Z_]+)(?!\$)", r"$\1 \2 \3 \4 \5$", md)
+    md = re.sub(r"\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
+    md = re.sub(r"\bChứa\s+n\s+số\b", r"Chứa $n$ số", md)
+    md = re.sub(r"\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
+    md = re.sub(r"\bdãy\s+a\s+gồm\b", r"dãy $a$ gồm", md)
+    md = re.sub(r"\btrong\s+dãy\s+a\b", r"trong dãy $a$", md)
+    md = re.sub(r"\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
+    md = re.sub(r"\bchỉ\s+số\s+\(i,\s*j\)", r"chỉ số $(i, j)$", md)
+
+    # Convert <= and >= to \le and \ge inside math mode
+    md = re.sub(r"(\$[^$\n]*?)(?:<=)(\s*[^$\n]*?\$)", r"\1\\le \2", md)
+    md = re.sub(r"(\$[^$\n]*?)(?:>=)(\s*[^$\n]*?\$)", r"\1\\ge \2", md)
 
     # Never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
 
-    # 3. Ensure example table is a markdown table
+    # 6. Ensure example table is a markdown table
     md = format_sample_table(md, io_filename)
 
     return md
@@ -460,38 +509,74 @@ def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
     if not full_text.strip():
         raise ValueError("Không trích xuất được văn bản từ PDF; Groq không nhận PDF scan chưa OCR")
 
+    # Clean headers, footers and page numbers across pages so subtasks/tables don't break
+    full_text = clean_pdf_noise(full_text)
+
     prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
 Nhiệm vụ của bạn:
-1. Đọc toàn bộ tệp PDF đề thi.
-2. Tách từng bài thi (Bài 1, Bài 2, ... hoặc Câu 1, Câu 2...).
-3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh:
-   - Sử dụng LaTeX math inline `$ ... $` cho các biến, công thức, số mũ (ví dụ: `$10^{18}$`, `$1 \\le L \\le R \\le 10^6$`, `$A_i$`).
-   - TUYỆT ĐỐI KHÔNG chuyển đổi tên người hoặc từ ngữ tiếng Việt như "An", "Em", "In", "Nam", "Lan" thành công thức toán như `$A_n$` hay `$E_m$`. "An", "Em" là tên riêng hoặc đại từ thông thường!
-   - TUYỆT ĐỐI KHÔNG biến các câu ví dụ minh họa trong mô tả (ví dụ: "Ví dụ: 9 là số chính phương vì 9 = 3^2") thành tiêu đề `#### Ví dụ`. Hãy giữ nó là `*Ví dụ:*` hoặc `**Ví dụ:**`.
-   - Tiêu đề `#### Ví dụ` CHỈ DÀNH CHO BẢNG TEST VÍ DỤ (Dữ liệu vào / Dữ liệu ra mẫu).
-   - Phần Bảng Test Ví dụ (sau Kết quả) BẮT BUỘC định dạng dưới dạng bảng Markdown chuẩn:
-     | `<TÊN_BÀI>.INP` | `<TÊN_BÀI>.OUT` | [GIẢI THÍCH] |
-     | :- | :- | [:- |]
-     | <dữ liệu vào> | <kết quả> | [<giải thích>] |
-   - LOẠI BỎ các dòng thừa: "ĐỀ CHÍNH THỨC", "ĐỀ THI CHÍNH THỨC", số trang "Trang X/Y", "HẾT".
-   - Định dạng rõ ràng các mục: `#### Yêu cầu`, `#### Dữ liệu vào`, `#### Kết quả`, `#### Ví dụ`, `#### Giới hạn`.
-   - Giữ nguyên toàn bộ nội dung, độ chính xác của đề bài, không được tóm tắt.
+1. Đọc toàn bộ nội dung PDF đề thi.
+2. Tách từng bài thi (Bài 1, Bài 2, Bài 3, Bài 4... hoặc Câu 1, Câu 2...).
+3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh tuân thủ tuyệt đối các quy tắc sau:
 
-LƯU Ý QUAN TRỌNG:
-- Đây là tác vụ trích xuất và định dạng văn bản sang Markdown KaTeX. KHÔNG GIẢI bài toán, KHÔNG suy nghĩ lời giải hay thuật toán.
-- Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm bất kỳ chữ gì ngoài JSON, không thêm markdown code blocks):
+QUY TẮC 1 - GIỮ NGUYÊN 100% VĂN BẢN GỐC, TUYỆT ĐỐI KHÔNG TÓM TẮT:
+- Giữ nguyên 100% từng câu chữ, toàn bộ mô tả, câu chuyện mở đầu của đề bài (ví dụ: 'Tài là học sinh giỏi toán và ham học hỏi...'). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay tự ý viết lại lời dẫn.
+- Giữ nguyên toàn bộ các mục: Lời dẫn, Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Ràng buộc / Giới hạn / Subtask.
+
+QUY TẮC 2 - CÔNG THỨC TOÁN LATEX KATEX CHUẨN XÁC:
+- MỌI biến số, công thức, số mũ, dãy số, bất đẳng thức PHẢI được bọc trong LaTeX math `$ ... $`:
+  + Biến đơn và biểu thức: `$n$`, `$m$`, `$k$`, `$i$`, `$j$`, `$a_i$`, `$a_j$`, `$a_i + a_j$`, `$1 \le i < j \le n$`, `$1 \le a_i \le 10^6$`.
+  + Dãy số: `$a_1, a_2, \dots, a_n$` (TUYỆT ĐỐI KHÔNG viết dạng chữ thường như a1, a_2, ..., an).
+  + Lũy thừa: `$10^3$`, `$10^6$`, `$10^9$`, `$10^{12}$`, `$10^{18}$`.
+  + Phép toán: `$1 < n \le 10^6$`, `$k \times k$`, `$m \times n$`.
+- TUYỆT ĐỐI KHÔNG chuyển đổi tên người hoặc từ ngữ tiếng Việt như "An", "Em", "In", "Nam", "Lan" thành công thức toán như `$A_n$` hay `$E_m$`.
+
+QUY TẮC 3 - CẤU TRÚC ĐỊNH DẠNG TỪNG BÀI:
+Mỗi bài gồm đầy đủ các mục theo thứ tự:
+### [Tiêu đề gốc, ví dụ: ### Bài 1 (3 điểm). Cặp số đặc biệt]
+
+[Toàn bộ văn bản mô tả, câu chuyện đề bài từ bản gốc giữ nguyên 100%]
+
+#### Yêu cầu
+[Yêu cầu chi tiết của bài toán]
+
+#### Dữ liệu vào
+[Mô tả tệp dữ liệu vào, ví dụ: Đọc từ tệp văn bản CAPSO.INP ...]
+
+#### Kết quả
+[Mô tả tệp kết quả ra, ví dụ: Ghi ra tệp văn bản CAPSO.OUT ...]
+
+#### Ví dụ
+BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
+| `<TÊN_BÀI>.INP` | `<TÊN_BÀI>.OUT` | Giải thích |
+| :- | :- | :- |
+| 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
+| 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
+
+*LƯU Ý BẢNG VÍ DỤ:*
+- Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
+- Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
+
+#### Giới hạn
+[Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
+- **60% số điểm:** Tương ứng số test có $1 < n \le 10^3$.
+- **40% số điểm:** Tương ứng số test khác có $10^3 < n \le 10^6$.
+
+*LƯU Ý ĐẶC BIỆT VỀ RÀNG BUỘC:* Phần Ràng buộc / Subtask của bài có thể nằm ở trang sau trong PDF, BẮT BUỘC PHẢI lấy đầy đủ đưa vào mục `#### Giới hạn` của bài đó, KHÔNG ĐƯỢC BỎ SÓT!
+
+QUY TẮC 4 - SCHEMA JSON TRẢ VỀ:
+Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
 {
   "problems": [
     {
-      "code": "CHINHPHUONG",
-      "title": "SỐ CHÍNH PHƯƠNG",
-      "io_filename": "chinhphuong",
-      "points": 60.0,
-      "markdown": "### Câu 1 (6.0 điểm).  SỐ CHÍNH PHƯƠNG\\n\\n..."
+      "code": "CAPSO",
+      "title": "Cặp số đặc biệt",
+      "io_filename": "capso",
+      "points": 30.0,
+      "markdown": "### Bài 1 (3 điểm). Cặp số đặc biệt\\n\\n..."
     }
   ]
 }
-- Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\frac, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
+- Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
     url = "https://api.groq.com/openai/v1/chat/completions"
