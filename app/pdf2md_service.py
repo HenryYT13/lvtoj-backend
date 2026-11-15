@@ -461,7 +461,11 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
-    # 2. Fix literal \n or \\n inside markdown table cells
+    # 2. Normalize Unicode math symbols emitted by LLM or PDF
+    md = md.translate(MATH_TRANSLATIONS)
+    md = md.replace("≤", r"\le ").replace("≥", r"\ge ").replace("≠", r"\ne ").replace("×", r"\times ").replace("…", r"\dots ")
+
+    # 3. Fix literal \n or \\n inside markdown table cells
     table_lines = []
     for line in md.split("\n"):
         stripped = line.strip()
@@ -471,10 +475,10 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         table_lines.append(line)
     md = "\n".join(table_lines)
 
-    # 3. Remove duplicate "Ví dụ:" right below "#### Ví dụ"
+    # 4. Remove duplicate "Ví dụ:" right below "#### Ví dụ"
     md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
 
-    # 4. Normalize common spaced subscripts emitted by PDF extraction / LLMs (e.g. a 1, a2, ..., an or unicode ellipsis).
+    # 5. Normalize common spaced subscripts emitted by PDF extraction / LLMs (e.g. a 1, a2, ..., an or unicode ellipsis).
     sequence_pattern = re.compile(
         r"(?i)(?P<lead>[\s\(]*)\$?\s*([a-zA-Z])_?\s*1\s*\$?\s*,\s*\$?\s*(?:\2)_?\s*2\s*\$?\s*,\s*(?:\\dots|…|(?:\.\s*){3,})\s*,\s*\$?\s*(?:\2)_?\s*([nmkNMKL-Z])\s*\$?(?P<trail>[\s\)\.\,]*)"
     )
@@ -488,6 +492,9 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         return f"{lead}${var}_1, {var}_2, \\dots, {var}_{idx}${trail}"
 
     md = sequence_pattern.sub(_replace_seq, md)
+
+    # Remove stray dollars around single variable inside math expressions: e.g. 1\le $a_i$\le 10
+    md = re.sub(r"(\\le|\\ge|<|>|=)\s*\$([a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\$\s*(\\le|\\ge|<|>|=)", r"\1 \2 \3", md)
 
     # 5. Normalize parens math expressions like (1 < n \le 10^6) or (1 \le a_i \le 10^6, 1 \le i \le n)
     # Ensure space between math and open paren: e.g. $a_n$( -> $a_n$ (
