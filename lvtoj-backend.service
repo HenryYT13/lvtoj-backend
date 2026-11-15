@@ -1,0 +1,23 @@
+[Unit]
+Description=LVTOJ Online Judge Backend API Service
+After=network.target
+
+[Service]
+Type=simple
+User=ttd
+Group=ttd
+WorkingDirectory=/home/ttd/lvtoj-backend
+EnvironmentFile=/home/ttd/lvtoj-backend/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ttd/lvtoj-backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --env-file /home/ttd/lvtoj-backend/.env
+
+# Tu dong restart neu gap loi hoac crash
+Restart=always
+RestartSec=3s
+
+# Log ra journalctl
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
