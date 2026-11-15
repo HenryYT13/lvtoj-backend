@@ -9,6 +9,15 @@ from typing import Dict, List, Optional, Tuple
 
 import pypdf
 
+try:
+    from .config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+except ImportError:
+    try:
+        from app.config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+    except ImportError:
+        _DEFAULT_GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+        _DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+
 # Common Unicode math symbols to normalize
 MATH_TRANSLATIONS = str.maketrans({
     "𝑎": "a", "𝑏": "b", "𝑐": "c", "𝑑": "d", "𝑒": "e", "𝑓": "f", "𝑔": "g", "ℎ": "h",
@@ -484,7 +493,7 @@ Trả về kết quả duy nhất dưới dạng JSON hợp lệ theo schema sau
 
     url = "https://api.groq.com/openai/v1/chat/completions"
     payload = {
-        "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
+        "model": os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b",
         "messages": [
             {
                 "role": "user",
@@ -566,7 +575,7 @@ def convert_pdf_to_markdown_files(
     os.makedirs(output_dir, exist_ok=True)
 
     # Groq is required for PDF extraction; there is no offline fallback.
-    key = api_key or os.getenv("GROQ_API_KEY")
+    key = api_key or os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
     if not key:
         raise ValueError("Thiếu GROQ_API_KEY. Hãy cấu hình GROQ_API_KEY trên server hoặc nhập API key khi tải PDF.")
 
