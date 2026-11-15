@@ -175,7 +175,8 @@ def list_problems(
                 title=p.title,
                 difficulty=p.difficulty,
                 tags=p.tags or "",
-                category=p.category or "Chưa phân loại",
+                category=p.category or "HSG THPT",
+                year=getattr(p, "year", 2026) or 2026,
                 points=p.points if p.points is not None else 100.0,
                 is_public=p.is_public,
                 solved=p.id in solved_set,
@@ -412,6 +413,13 @@ async def extract_pdf_markdown(
             pdf_path=tmp_path,
             api_key=api_key or None,
         )
+        if isinstance(results, dict):
+            return {
+                "filename": file.filename,
+                "count": len(results.get("problems", [])),
+                "exam_info": results.get("exam_info", {}),
+                "problems": results.get("problems", []),
+            }
         return {
             "filename": file.filename,
             "count": len(results),

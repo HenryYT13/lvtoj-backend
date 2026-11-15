@@ -24,11 +24,12 @@ class Problem(Base):
     statement_md: Mapped[str] = mapped_column(Text, default="")
     difficulty: Mapped[str] = mapped_column(String(16), default="easy")  # easy | medium | hard
     tags: Mapped[str] = mapped_column(String(300), default="")  # comma separated
-    category: Mapped[str] = mapped_column(String(64), default="Chưa phân loại")  # Nhóm (DMOJ style)
+    category: Mapped[str] = mapped_column(String(64), default="HSG THPT")  # Đợt thi (HSG THPT, TS10, etc.)
+    year: Mapped[Optional[int]] = mapped_column(Integer, default=2026, nullable=True, index=True)  # Năm thi
     points: Mapped[float] = mapped_column(Float, default=100.0)  # Điểm số
-    is_public: Mapped[bool] = mapped_column(Boolean, default=True)  # Public vs Private (Contest-only)
+    is_public: Mapped[bool] = mapped_column(Boolean, default=False)  # Mặc định ẩn
     time_limit_ms: Mapped[int] = mapped_column(Integer, default=1000)
-    memory_limit_mb: Mapped[int] = mapped_column(Integer, default=256)
+    memory_limit_mb: Mapped[int] = mapped_column(Integer, default=1024)
     io_filename: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     sample_input: Mapped[str] = mapped_column(Text, default="")
     sample_output: Mapped[str] = mapped_column(Text, default="")

@@ -385,6 +385,82 @@ def normalize_io_slug(val: Optional[str], default_code: str = "") -> str:
     return s.lower() if s else default_code.lower().strip()
 
 
+def extract_exam_info_heuristic(full_text: str) -> Dict:
+    """Extract contest title, category (đợt thi: HSG, TS10, etc.), year (năm thi), and organizer from contest text."""
+    header = full_text[:1500]
+    header_lower = header.lower()
+
+    # 1. Year (năm thi)
+    year = 2026
+    m_year = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", header)
+    if m_year:
+        # e.g. 2026 - 2027 -> 2026, or 2025 - 2026 -> 2026
+        y1, y2 = int(m_year.group(1)), int(m_year.group(2))
+        year = y2 if y2 - y1 == 1 and y2 <= 2030 else y1
+    else:
+        m_single = re.search(r"năm\s*(?:học\s*)?(20\d\d)", header, re.I)
+        if m_single:
+            year = int(m_single.group(1))
+        else:
+            m_any = re.search(r"\b(202[0-9]|201[5-9])\b", header)
+            if m_any:
+                year = int(m_any.group(1))
+
+    # 2. Category / Đợt thi (HSG, TS10, etc.)
+    cat = "HSG THPT"
+    if any(k in header_lower for k in ["tuyển sinh 10", "vào lớp 10", "chuyên hạ long", "lớp 10 thpt chuyên", "ts10", "tuyển sinh lớp 10"]):
+        cat = "Tuyển sinh 10 Chuyên"
+    elif any(k in header_lower for k in ["lớp 9", "lớp 8", "thcs"]):
+        cat = "HSG THCS"
+    elif any(k in header_lower for k in ["chọn đội tuyển", "đội tuyển hsg", "vòng 2", "đtqg"]):
+        cat = "Chọn Đội tuyển"
+    elif any(k in header_lower for k in ["quốc gia", "hsgqg"]):
+        cat = "HSG Quốc gia"
+    elif any(k in header_lower for k in ["duyên hải", "dhbb"]):
+        cat = "Duyên hải Bắc Bộ"
+    elif any(k in header_lower for k in ["hùng vương", "thhv"]):
+        cat = "Trại hè Hùng Vương"
+    elif any(k in header_lower for k in ["30/4", "30 tháng 4"]):
+        cat = "Olympic 30/4"
+    elif any(k in header_lower for k in ["tin học trẻ"]):
+        cat = "Tin học trẻ"
+    elif any(k in header_lower for k in ["học sinh giỏi", "hsg", "thpt", "lớp 12", "lớp 11", "lớp 10"]):
+        cat = "HSG THPT"
+
+    # 3. Province / Organizer
+    org = "Toàn quốc"
+    try:
+        from .constants import VIETNAM_PROVINCES_63
+    except ImportError:
+        try:
+            from app.constants import VIETNAM_PROVINCES_63
+        except ImportError:
+            VIETNAM_PROVINCES_63 = ["Bắc Ninh", "Hải Phòng", "Quảng Ninh", "Hà Nội", "Đà Nẵng", "Huế", "Cần Thơ", "Hồ Chí Minh"]
+
+    for p in VIETNAM_PROVINCES_63:
+        if p.lower() in header_lower:
+            org = p
+            break
+
+    # 4. Form title
+    if cat == "Tuyển sinh 10 Chuyên":
+        title = f"Tuyển sinh 10 chuyên Tin {org} {year}"
+    elif cat == "HSG THPT":
+        title = f"HSG12 {org} {year}"
+    elif cat == "Chọn Đội tuyển":
+        title = f"Chọn ĐTQG {org} {year}"
+    else:
+        title = f"{cat} {org} {year}"
+
+    return {
+        "title": title,
+        "category": cat,
+        "year": year,
+        "organizer": org,
+        "scope": org,
+    }
+
+
 def split_problems_heuristic(full_text: str) -> List[Dict]:
     """Split the PDF full text into distinct problems and format each with Markdown + LaTeX."""
     overview = extract_contest_overview(full_text)
@@ -731,21 +807,50 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 
 *LƯU Ý ĐẶC BIỆT VỀ RÀNG BUỘC:* Phần Ràng buộc / Subtask của bài có thể nằm ở trang sau trong PDF, BẮT BUỘC PHẢI lấy đầy đủ đưa vào mục `#### Giới hạn` của bài đó, KHÔNG ĐƯỢC BỎ SÓT!
 
-QUY TẮC 4 - TỰ ĐỘNG PHÂN LOẠI ĐỘ KHÓ & NHÓM BÀI (THỂ LOẠI):
-- Với mỗi bài, bạn BẮT BUỘC phải đọc kỹ nội dung, thuật toán giải và phân loại:
-  + "difficulty": "easy" (Bài dễ: mảng 1 chiều, duyệt cơ bản, tính toán số học đơn giản), "medium" (Trung bình: hai con trỏ, binary search, tham lam, QHĐ cơ bản), hoặc "hard" (Khó: QHĐ nâng cao, đồ thị, cấu trúc dữ liệu cây Fenwick/Segment Tree, hình học phức tạp).
-  + "category": Nhóm / Thể loại bài toán phù hợp nhất (ví dụ: "Toán học", "Mảng & Chuỗi", "Quy hoạch động", "Đồ thị", "Tham lam", "Tìm kiếm nhị phân", "Cấu trúc dữ liệu", "Hình học", "Hai con trỏ", "Duyệt & Vét cạn").
+QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM THI):
+1. Thông tin kỳ thi (exam_info):
+   - Đọc kỹ phần tiêu đề / mở đầu của đề thi trong PDF để trích xuất:
+     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2026", "HSG12 Bắc Ninh 2026", "Chọn ĐTQG Đà Nẵng 2026").
+     + "category": Đợt thi chuẩn, BẮT BUỘC chọn 1 trong các giá trị:
+       "Tuyển sinh 10 Chuyên" (nếu là thi tuyển sinh vào lớp 10 chuyên Tin, TS10)
+       "HSG THPT" (nếu là thi HSG cấp tỉnh/thành phố lớp 10, 11, 12 THPT)
+       "HSG THCS" (nếu là thi HSG cấp huyện/tỉnh lớp 8, 9 THCS)
+       "Chọn Đội tuyển" (nếu là chọn đội tuyển dự thi quốc gia, vòng 2)
+       "HSG Quốc gia" (nếu là thi HSGQG)
+       "Duyên hải Bắc Bộ" (nếu là Duyên hải & ĐBB)
+       "Trại hè Hùng Vương" (nếu là Trại hè Hùng Vương)
+       "Olympic 30/4" (nếu là Olympic 30/4)
+       "Tin học trẻ" (nếu là Tin học trẻ)
+       "Khác"
+     + "year": Năm thi (số nguyên, ví dụ: 2026, 2025...). Nếu ghi "Năm học 2026 - 2027" thì lấy 2026; "Năm học 2025 - 2026" thì lấy 2026.
+     + "organizer": Tỉnh / Nơi tổ chức (ví dụ: "Bắc Ninh", "Quảng Ninh", "Hải Phòng", "Hà Nội", "Toàn quốc"...).
+     + "scope": Phạm vi thí sinh (ví dụ: "Bắc Ninh", "Toàn quốc"...).
+
+2. Với từng bài tập (problems):
+   - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
+   - "year": Năm thi của đề (ví dụ: 2026).
+   - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
+   - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2026, Bắc Ninh, TS10").
 
 QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
 Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
 {
+  "exam_info": {
+    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2026",
+    "category": "Tuyển sinh 10 Chuyên",
+    "year": 2026,
+    "organizer": "Bắc Ninh",
+    "scope": "Bắc Ninh"
+  },
   "problems": [
     {
       "code": "CAPSO",
       "title": "Cặp số đặc biệt",
       "io_filename": "capso",
       "difficulty": "easy",
-      "category": "Toán học",
+      "category": "Tuyển sinh 10 Chuyên",
+      "year": 2026,
+      "tags": "2026, Bắc Ninh, TS10",
       "points": 30.0,
       "markdown": "### Bài 1 (3 điểm). Cặp số đặc biệt\\n\\n..."
     }
@@ -846,25 +951,47 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 
                 if isinstance(result, dict):
                     probs = result.get("problems", [])
+                    exam_info_raw = result.get("exam_info", {})
                 elif isinstance(result, list):
                     probs = result
+                    exam_info_raw = {}
                 else:
                     probs = []
+                    exam_info_raw = {}
 
                 if probs:
+                    heur = extract_exam_info_heuristic(full_text)
+                    exam_info = {
+                        "title": exam_info_raw.get("title") or heur["title"],
+                        "category": exam_info_raw.get("category") or heur["category"],
+                        "year": int(exam_info_raw.get("year") or heur["year"]),
+                        "organizer": exam_info_raw.get("organizer") or heur["organizer"],
+                        "scope": exam_info_raw.get("scope") or heur["scope"],
+                    }
+
                     for p in probs:
                         c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
                         diff = str(p.get("difficulty", "easy")).lower().strip()
                         if diff not in ["easy", "medium", "hard"]:
                             diff = "easy"
-                        cat = str(p.get("category", "")).strip() or "Chưa phân loại"
+                        cat = str(p.get("category", "")).strip()
+                        if not cat or cat in ["Chưa phân loại", "Toán học", "Mảng & Chuỗi", "Quy hoạch động"]:
+                            cat = exam_info["category"]
+
+                        yr = int(p.get("year") or exam_info["year"])
 
                         p["code"] = c
                         p["difficulty"] = diff
                         p["category"] = cat
+                        p["year"] = yr
+                        p["tags"] = f"{yr}, {exam_info['organizer']}, {cat}"
                         p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
                         p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p["io_filename"])
-                    return probs
+
+                    return {
+                        "exam_info": exam_info,
+                        "problems": probs,
+                    }
         except urllib.error.HTTPError as e:
             error_body = ""
             try:
@@ -905,7 +1032,19 @@ def convert_pdf_to_markdown_files(
         raise ValueError("Thiếu GROQ_API_KEY. Hãy cấu hình GROQ_API_KEY trên server hoặc nhập API key khi tải PDF.")
 
     print("Đang phân tích PDF bằng Groq AI...")
-    problems = extract_pdf_with_groq(pdf_path, key)
+    extraction_res = extract_pdf_with_groq(pdf_path, key)
+    if isinstance(extraction_res, dict):
+        exam_info = extraction_res.get("exam_info", {})
+        problems = extraction_res.get("problems", [])
+    else:
+        problems = extraction_res
+        exam_info = {
+            "title": "Đề thi mới",
+            "category": "HSG THPT",
+            "year": 2026,
+            "organizer": "Toàn quốc",
+            "scope": "Toàn quốc",
+        }
 
     saved_files = []
     for p in problems:
@@ -922,7 +1061,9 @@ def convert_pdf_to_markdown_files(
             "title": p.get("title", code),
             "io_filename": io_name,
             "difficulty": p.get("difficulty", "easy"),
-            "category": p.get("category", "Chưa phân loại"),
+            "category": p.get("category", exam_info.get("category", "HSG THPT")),
+            "year": int(p.get("year") or exam_info.get("year") or 2026),
+            "tags": p.get("tags", f"{exam_info.get('year', 2026)}, {exam_info.get('organizer', 'Toàn quốc')}"),
             "points": p.get("points", 100.0),
             "filename": filename,
             "filepath": filepath,
@@ -930,4 +1071,7 @@ def convert_pdf_to_markdown_files(
         })
         print(f"-> Đã xuất: {filepath} ({len(p['markdown'])} ký tự)")
 
-    return saved_files
+    return {
+        "exam_info": exam_info,
+        "problems": saved_files,
+    }

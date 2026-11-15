@@ -60,7 +60,8 @@ class ProblemBase(BaseModel):
     statement_md: str = ""
     difficulty: Literal["easy", "medium", "hard"] = "easy"
     tags: str = ""
-    category: str = "Chưa phân loại"
+    category: str = "HSG THPT"
+    year: Optional[int] = Field(default=2026, ge=1990, le=2100)
     points: float = 100.0
     is_public: bool = False
     time_limit_ms: int = Field(default=1000, ge=100, le=20000)
@@ -104,6 +105,7 @@ class ProblemUpdate(BaseModel):
     difficulty: Optional[Literal["easy", "medium", "hard"]] = None
     tags: Optional[str] = None
     category: Optional[str] = None
+    year: Optional[int] = Field(default=None, ge=1990, le=2100)
     points: Optional[float] = None
     is_public: Optional[bool] = None
     time_limit_ms: Optional[int] = Field(default=None, ge=100, le=20000)
@@ -140,7 +142,8 @@ class ProblemListItem(ORM):
     title: str
     difficulty: str
     tags: str
-    category: str = "Chưa phân loại"
+    category: str = "HSG THPT"
+    year: Optional[int] = 2026
     points: float = 100.0
     is_public: bool = True
     solved: bool = False
