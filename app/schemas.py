@@ -62,9 +62,9 @@ class ProblemBase(BaseModel):
     tags: str = ""
     category: str = "Chưa phân loại"
     points: float = 100.0
-    is_public: bool = True
+    is_public: bool = False
     time_limit_ms: int = Field(default=1000, ge=100, le=20000)
-    memory_limit_mb: int = Field(default=256, ge=16, le=2048)
+    memory_limit_mb: int = Field(default=1024, ge=16, le=2048)
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
     sample_input: str = ""
     sample_output: str = ""

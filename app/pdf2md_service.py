@@ -443,6 +443,19 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
         io_name = normalize_io_slug(info.get("io_filename"), code)
         formatted = format_sample_table(formatted, io_name)
 
+        # Determine heuristic difficulty & category
+        diff = "easy" if i == 0 else ("medium" if i < 3 else "hard")
+        cat = "Chưa phân loại"
+        lower_text = cleaned.lower()
+        if any(k in lower_text for k in ["đồ thị", "cây", "đỉnh", "cạnh", "dijkstra", "bfs", "dfs"]):
+            cat = "Đồ thị"
+        elif any(k in lower_text for k in ["quy hoạch động", "dãy con", "bảng phương án"]):
+            cat = "Quy hoạch động"
+        elif any(k in lower_text for k in ["ước", "nguyên tố", "chia hết", "ước chung", "bội chung", "mod", "modulo"]):
+            cat = "Toán học"
+        elif any(k in lower_text for k in ["xâu", "kí tự", "ký tự", "chuỗi"]):
+            cat = "Mảng & Chuỗi"
+
         # Ensure top heading is clean
         # e.g. "### Bài 1 (6,0 điểm). Tổng ước"
         formatted = re.sub(
@@ -456,6 +469,8 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
             "code": code,
             "title": title,
             "io_filename": io_name,
+            "difficulty": diff,
+            "category": cat,
             "points": info.get("points", 100.0),
             "markdown": formatted,
         })
@@ -628,6 +643,13 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # 20. Ensure example table is a markdown table
     md = format_sample_table(md, io_filename)
 
+    # 21. Clean any leftover placeholder <TÊN_BÀI>.INP / <TÊN_BÀI>.OUT
+    if io_filename:
+        io_upper = io_filename.upper()
+        md = re.sub(r"`?<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI|TÊN_FILE|NAME)\s*>\.INP`?", f"`{io_upper}.INP`", md, flags=re.I)
+        md = re.sub(r"`?<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI|TÊN_FILE|NAME)\s*>\.OUT`?", f"`{io_upper}.OUT`", md, flags=re.I)
+        md = re.sub(r"<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI)\s*>", io_upper, md, flags=re.I)
+
     return md
 
 
@@ -677,7 +699,8 @@ Mỗi bài gồm đầy đủ các mục theo thứ tự:
 
 #### Ví dụ
 BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
-| `<TÊN_BÀI>.INP` | `<TÊN_BÀI>.OUT` | Giải thích |
+(Cột tiêu đề bắt buộc dùng đúng tên file thực tế của bài, ví dụ CAPSO.INP và CAPSO.OUT, TUYỆT ĐỐI KHÔNG ghi chữ chung chung <TÊN_BÀI>)
+| `CAPSO.INP` | `CAPSO.OUT` | Giải thích |
 | :- | :- | :- |
 | 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
 | 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
@@ -685,6 +708,7 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 *LƯU Ý BẢNG VÍ DỤ:*
 - Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
 - Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
+- Tiêu đề cột input và output PHẢI là `<MÃ_BÀI>.INP` và `<MÃ_BÀI>.OUT` thực tế của bài đó, KHÔNG ghi `<TÊN_BÀI>`.
 
 #### Giới hạn
 [Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
@@ -693,7 +717,12 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 
 *LƯU Ý ĐẶC BIỆT VỀ RÀNG BUỘC:* Phần Ràng buộc / Subtask của bài có thể nằm ở trang sau trong PDF, BẮT BUỘC PHẢI lấy đầy đủ đưa vào mục `#### Giới hạn` của bài đó, KHÔNG ĐƯỢC BỎ SÓT!
 
-QUY TẮC 4 - SCHEMA JSON TRẢ VỀ:
+QUY TẮC 4 - TỰ ĐỘNG PHÂN LOẠI ĐỘ KHÓ & NHÓM BÀI (THỂ LOẠI):
+- Với mỗi bài, bạn BẮT BUỘC phải đọc kỹ nội dung, thuật toán giải và phân loại:
+  + "difficulty": "easy" (Bài dễ: mảng 1 chiều, duyệt cơ bản, tính toán số học đơn giản), "medium" (Trung bình: hai con trỏ, binary search, tham lam, QHĐ cơ bản), hoặc "hard" (Khó: QHĐ nâng cao, đồ thị, cấu trúc dữ liệu cây Fenwick/Segment Tree, hình học phức tạp).
+  + "category": Nhóm / Thể loại bài toán phù hợp nhất (ví dụ: "Toán học", "Mảng & Chuỗi", "Quy hoạch động", "Đồ thị", "Tham lam", "Tìm kiếm nhị phân", "Cấu trúc dữ liệu", "Hình học", "Hai con trỏ", "Duyệt & Vét cạn").
+
+QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
 Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
 {
   "problems": [
@@ -701,6 +730,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
       "code": "CAPSO",
       "title": "Cặp số đặc biệt",
       "io_filename": "capso",
+      "difficulty": "easy",
+      "category": "Toán học",
       "points": 30.0,
       "markdown": "### Bài 1 (3 điểm). Cặp số đặc biệt\\n\\n..."
     }
@@ -809,7 +840,14 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 if probs:
                     for p in probs:
                         c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
+                        diff = str(p.get("difficulty", "easy")).lower().strip()
+                        if diff not in ["easy", "medium", "hard"]:
+                            diff = "easy"
+                        cat = str(p.get("category", "")).strip() or "Chưa phân loại"
+
                         p["code"] = c
+                        p["difficulty"] = diff
+                        p["category"] = cat
                         p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
                         p["markdown"] = sanitize_markdown_output(p.get("markdown", ""), p["io_filename"])
                     return probs
@@ -869,6 +907,8 @@ def convert_pdf_to_markdown_files(
             "code": code,
             "title": p.get("title", code),
             "io_filename": io_name,
+            "difficulty": p.get("difficulty", "easy"),
+            "category": p.get("category", "Chưa phân loại"),
             "points": p.get("points", 100.0),
             "filename": filename,
             "filepath": filepath,
