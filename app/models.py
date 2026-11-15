@@ -37,6 +37,9 @@ class Problem(Base):
     test_cases: Mapped[List["TestCase"]] = relationship(
         back_populates="problem", cascade="all, delete-orphan", order_by="TestCase.order_index"
     )
+    exam_links: Mapped[List["ExamProblem"]] = relationship(
+        back_populates="problem", cascade="all, delete-orphan"
+    )
 
 
 class TestCase(Base):
@@ -120,3 +123,40 @@ class Submission(Base):
         Index("ix_sub_user_problem_verdict", "user_id", "problem_id", "verdict"),
         Index("ix_sub_contest_user", "contest_id", "user_id"),
     )
+
+
+# ==========================================
+# EXAMS (Thư viện đề thi - DMOJ / ClueOJ style)
+# ==========================================
+class Exam(Base):
+    __tablename__ = "exams"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(255), index=True)
+    category: Mapped[str] = mapped_column(String(64), default="HSG THPT", index=True)
+    scope: Mapped[str] = mapped_column(String(64), default="Toàn quốc", index=True)
+    organizer: Mapped[str] = mapped_column(String(128), default="")
+    year: Mapped[int] = mapped_column(Integer, default=2026, index=True)
+    exam_date: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)  # e.g. "2026-06-24" or "24/06/2026"
+    description: Mapped[str] = mapped_column(Text, default="")
+    is_public: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problems: Mapped[List["ExamProblem"]] = relationship(
+        back_populates="exam", cascade="all, delete-orphan", order_by="ExamProblem.order_index"
+    )
+
+
+class ExamProblem(Base):
+    __tablename__ = "exam_problems"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    exam_id: Mapped[int] = mapped_column(ForeignKey("exams.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    points: Mapped[float] = mapped_column(Float, default=10.0)
+    order_index: Mapped[int] = mapped_column(Integer, default=0)
+
+    exam: Mapped[Exam] = relationship(back_populates="problems")
+    problem: Mapped[Problem] = relationship(back_populates="exam_links")
+
+    __table_args__ = (UniqueConstraint("exam_id", "problem_id", name="uq_exam_problem"),)
+

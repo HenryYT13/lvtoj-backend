@@ -5,7 +5,7 @@ from sqlalchemy import text
 
 from .config import CORS_ORIGINS
 from .database import Base, engine
-from .routers import auth, contests, leaderboard, problems, submissions, users
+from .routers import auth, contests, exams, leaderboard, problems, submissions, users
 
 # Create new tables
 Base.metadata.create_all(bind=engine)
@@ -44,7 +44,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for r in (auth, problems, contests, submissions, leaderboard, users):
+for r in (auth, problems, contests, exams, submissions, leaderboard, users):
     app.include_router(r.router)
 
 

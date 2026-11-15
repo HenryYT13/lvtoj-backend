@@ -274,3 +274,94 @@ class GenerateTestsResponse(BaseModel):
     count: int
     tests: List[GeneratedTestCase]
 
+
+# ==========================================
+# EXAMS (Thư viện đề thi)
+# ==========================================
+class ExamProblemItem(BaseModel):
+    problem_id: int
+    code: str
+    title: str
+    points: float = 10.0
+    order_index: int = 0
+    user_score: float = 0.0
+    user_progress: float = 0.0
+    user_verdict: Optional[str] = None
+
+
+class ExamListItem(BaseModel):
+    id: int
+    code: str
+    title: str
+    category: str
+    scope: str
+    organizer: str
+    year: int
+    exam_date: Optional[str] = None
+    description: str = ""
+    is_public: bool = True
+    problem_count: int = 0
+    total_points: float = 0.0
+    user_score: float = 0.0
+    user_progress: float = 0.0
+    created_at: datetime
+
+
+class ExamDetail(BaseModel):
+    id: int
+    code: str
+    title: str
+    category: str
+    scope: str
+    organizer: str
+    year: int
+    exam_date: Optional[str] = None
+    description: str = ""
+    is_public: bool = True
+    total_points: float = 0.0
+    user_score: float = 0.0
+    user_progress: float = 0.0
+    created_at: datetime
+    problems: List[ExamProblemItem] = []
+
+
+class ExamProblemInput(BaseModel):
+    problem_id: int
+    points: float = 10.0
+    order_index: int = 0
+
+
+class ExamCreate(BaseModel):
+    code: str = Field(min_length=2, max_length=64)
+    title: str = Field(min_length=2, max_length=255)
+    category: str = Field(default="HSG THPT", max_length=64)
+    scope: str = Field(default="Toàn quốc", max_length=64)
+    organizer: str = Field(default="", max_length=128)
+    year: int = Field(default=2026, ge=1990, le=2100)
+    exam_date: Optional[str] = None
+    description: Optional[str] = ""
+    is_public: bool = True
+    problems: List[ExamProblemInput] = []
+
+
+class ExamUpdate(BaseModel):
+    code: Optional[str] = Field(default=None, min_length=2, max_length=64)
+    title: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    category: Optional[str] = None
+    scope: Optional[str] = None
+    organizer: Optional[str] = None
+    year: Optional[int] = Field(default=None, ge=1990, le=2100)
+    exam_date: Optional[str] = None
+    description: Optional[str] = None
+    is_public: Optional[bool] = None
+    problems: Optional[List[ExamProblemInput]] = None
+
+
+class ExamListResponse(BaseModel):
+    items: List[ExamListItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
