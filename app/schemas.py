@@ -82,7 +82,7 @@ class ProblemBase(BaseModel):
         s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
         # Remove all spaces and disallowed characters
         s = re.sub(r"[^A-Za-z0-9_-]", "", s)
-        return s or None
+        return s.upper() or None
 
     @field_validator("code", mode="before")
     @classmethod
@@ -124,7 +124,7 @@ class ProblemUpdate(BaseModel):
             return None
         s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
         s = re.sub(r"[^A-Za-z0-9_-]", "", s)
-        return s or None
+        return s.upper() or None
 
     @field_validator("code", mode="before")
     @classmethod
@@ -306,7 +306,7 @@ class LeaderboardRow(BaseModel):
 # ---- AI Test Generator ----
 class GenerateTestsRequest(BaseModel):
     statement_md: str
-    count: int = Field(default=5, ge=1, le=50)
+    count: int = Field(default=40, ge=1, le=50)
     custom_prompt: Optional[str] = None
     api_key: Optional[str] = None
 

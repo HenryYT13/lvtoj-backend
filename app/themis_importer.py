@@ -277,7 +277,7 @@ def inspect_themis_directory(directory_path: str) -> Dict:
             problems_found.append({
                 "code": prob_code,
                 "path": directory_path,
-                "io_filename": detected_io or prob_code.lower(),
+                "io_filename": (detected_io or prob_code).upper(),
                 "test_count": len(tests),
                 "sample_count": sum(1 for t in tests if t["is_sample"]),
             })
@@ -289,7 +289,7 @@ def inspect_themis_directory(directory_path: str) -> Dict:
                 problems_found.append({
                     "code": d.upper(),
                     "path": p_path,
-                    "io_filename": detected_io or d.lower(),
+                    "io_filename": (detected_io or d).upper(),
                     "test_count": len(tests),
                     "sample_count": sum(1 for t in tests if t["is_sample"]),
                 })
@@ -346,14 +346,14 @@ def import_themis_contest_db(
                 is_public=is_public,
                 time_limit_ms=tl,
                 memory_limit_mb=256,
-                io_filename=detected_io or code.lower(),
+                io_filename=(detected_io or code).upper(),
                 sample_input=sample_in,
                 sample_output=sample_out,
             )
             db.add(p)
             db.flush()
         else:
-            p.io_filename = detected_io or p.io_filename
+            p.io_filename = (detected_io or p.io_filename or code).upper()
             p.sample_input = sample_in
             p.sample_output = sample_out
             if code in BAC_NINH_STATEMENTS:

@@ -89,7 +89,7 @@ def _parse_tests_from_text(raw_text: str) -> List[Dict]:
 
 def generate_tests_with_groq(
     statement_md: str,
-    count: int = 5,
+    count: int = 40,
     custom_prompt: Optional[str] = None,
     api_key: Optional[str] = None,
 ) -> List[Dict]:

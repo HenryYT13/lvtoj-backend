@@ -367,7 +367,7 @@ def extract_contest_overview(full_text: str) -> Dict[str, Dict]:
                 "index": idx,
                 "title": title,
                 "code": code,
-                "io_filename": code.lower(),
+                "io_filename": code.upper(),
                 "inp_file": inp,
                 "out_file": out,
                 "points": float(pts) if pts else 100.0,
@@ -382,7 +382,7 @@ def normalize_io_slug(val: Optional[str], default_code: str = "") -> str:
     s = str(val or default_code).strip()
     s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
     s = re.sub(r"[^A-Za-z0-9_-]", "", s)
-    return s.lower() if s else default_code.lower().strip()
+    return s.upper() if s else default_code.upper().strip()
 
 
 def extract_exam_info_heuristic(full_text: str) -> Dict:
@@ -723,17 +723,27 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = format_sample_table(md, io_filename)
 
     # 21. Clean any leftover placeholder <TÊN_BÀI>.INP / <TÊN_BÀI>.OUT
-    if io_filename:
-        io_upper = io_filename.upper()
-        md = re.sub(r"`?<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI|TÊN_FILE|NAME)\s*>\.INP`?", f"`{io_upper}.INP`", md, flags=re.I)
-        md = re.sub(r"`?<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI|TÊN_FILE|NAME)\s*>\.OUT`?", f"`{io_upper}.OUT`", md, flags=re.I)
-        md = re.sub(r"<\s*(?:TÊN_BÀI|TEN_BAI|TÊN\s*BÀI)\s*>", io_upper, md, flags=re.I)
+    target_io = (io_filename or "").strip().upper()
+    if not target_io:
+        m_slug = re.search(r"\b([A-Za-z0-9_-]+)\.(?:INP|inp)\b", md)
+        if m_slug:
+            target_io = m_slug.group(1).upper()
 
-    # 22. Wrap I/O filenames in backticks throughout the markdown if not already wrapped
-    # e.g. CAPSO.INP -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
+    if target_io:
+        md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.INP`?", f"`{target_io}.INP`", md, flags=re.I)
+        md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.OUT`?", f"`{target_io}.OUT`", md, flags=re.I)
+        md = re.sub(r"<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI)\s*>", target_io, flags=re.I)
+
+    # 22. Capitalize all I/O filenames and wrap in backticks throughout the markdown
+    # e.g. capso.inp -> `CAPSO.INP`, CAPSO.INP -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
+    def _upper_io_file(m):
+        slug = m.group(1).upper()
+        ext = m.group(2).upper()
+        return f"`{slug}.{ext}`"
+
     md = re.sub(
-        r"(?<![`/A-Za-z0-9_])([A-Za-z0-9_-]+\.(?:INP|OUT|inp|out))\b(?![`A-Za-z0-9_])",
-        r"`\1`",
+        r"`?([A-Za-z0-9_-]+)\.(INP|OUT|inp|out)`?",
+        _upper_io_file,
         md,
     )
 
@@ -830,6 +840,8 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
      + "scope": Phạm vi thí sinh (ví dụ: "Bắc Ninh", "Toàn quốc"...).
 
 2. Với từng bài tập (problems):
+   - "code": Mã bài viết hoa không dấu (ví dụ: "CAPSO", "TRANH", "THUONG").
+   - "io_filename": Tên file không có đuôi .INP/.OUT, BẮT BUỘC VIẾT HOA TOÀN BỘ (ví dụ: "CAPSO", "TRANH", "THUONG").
    - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
    - "year": Năm thi của đề (ví dụ: 2026).
    - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
@@ -849,7 +861,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
     {
       "code": "CAPSO",
       "title": "Cặp số đặc biệt",
-      "io_filename": "capso",
+      "io_filename": "CAPSO",
       "difficulty": "easy",
       "category": "Tuyển sinh 10 Chuyên",
       "year": 2026,

@@ -86,7 +86,13 @@ def _to_out(p: Problem) -> ProblemOut:
 
 
 def _norm_io(name: Optional[str]) -> Optional[str]:
-    return name.strip() or None if name is not None else None
+    if not name:
+        return None
+    import re
+    s = str(name).strip()
+    s = re.sub(r"\.(?:inp|out|in)$", "", s, flags=re.I).strip()
+    s = re.sub(r"[^A-Za-z0-9_-]", "", s)
+    return s.upper() or None
 
 
 @router.get("", response_model=List[ProblemListItem])
