@@ -515,7 +515,34 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     )
     md = pattern_chain.sub(_wrap_ineq_chain, md)
 
-    # 7. Arithmetic between subscript variables: e.g. a_i + a_j -> $a_i + a_j$
+    # 7. Fix whitespace-separated variable subscripts from PDF OCR: a i -> a_i, a j -> a_j, w i -> w_i, a i,j -> a_{i,j}
+    md = re.sub(r"(?<!\$)\ba\s+([ijk])\b(?!\$)", r"a_\1", md)
+    md = re.sub(r"(?<!\$)\bw\s+([ijk])\b(?!\$)", r"w_\1", md)
+    md = re.sub(r"(?<!\$)\ba\s+i\s*,\s*j\b(?!\$)", r"a_{i,j}", md)
+
+    # 8. Dimensions with \times: e.g. m\times n -> $m \times n$, k\times k -> $k \times k$
+    md = re.sub(
+        r"(?<!\$)\b([a-zA-Z0-9]+)\s*\\times\s*([a-zA-Z0-9]+)\b(?!\$)",
+        lambda m: f"${m.group(1)} \\times {m.group(2)}$",
+        md,
+    )
+
+    # 9. Isolated single equality: e.g. K = 2, K = 3
+    md = re.sub(r"(?<!\$)\b([A-Z])\s*=\s*(\d+)\b(?!\$)", r"$\1 = \2$", md)
+
+    # 10. Chains with commas like 1\le m, n\le 100 or 100 < m, n \le 1000
+    def _wrap_comma_chain(m):
+        prefix = md[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        return f"${m.group(0).strip()}$"
+
+    pattern_comma_chain = re.compile(
+        r"(?<!\$)\b(\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z])\s*(?:\\le|\\ge|<|>|<=|>=)\s*([a-zA-Z]),\s*([a-zA-Z])\s*(?:\\le|\\ge|<|>|<=|>=)\s*(\d+|[a-zA-Z])(?!\$)"
+    )
+    md = pattern_comma_chain.sub(_wrap_comma_chain, md)
+
+    # 11. Arithmetic between subscript variables: e.g. a_i + a_j -> $a_i + a_j$
     def _wrap_arith(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
@@ -524,7 +551,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
 
     md = re.sub(r"\b([a-zA-Z]_[a-zA-Z0-9]+)\s*([\+\-\*\/])\s*([a-zA-Z]_[a-zA-Z0-9]+)", _wrap_arith, md)
 
-    # 8. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$ (e.g. 10^3 < n \le 10^6)
+    # 12. Wrap unparenthesized inequalities containing \le or \ge not yet in $...$ (e.g. 10^3 < n \le 10^6, n\le 10^{3})
     def _wrap_raw_ineq(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
@@ -537,7 +564,13 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     )
     md = pattern_raw_ineq.sub(_wrap_raw_ineq, md)
 
-    # 9. Subscript variables outside math mode (e.g. a_i, a_j, w_i)
+    # Also match single inequality: e.g. n\le 10^{3} or K\le n
+    pattern_single_ineq = re.compile(
+        r"(?<!\$)\b([a-zA-Z0-9_\^\{\}]+\s*\\(?:le|ge)\s*[a-zA-Z0-9_\^\{\}]+)(?!\$)"
+    )
+    md = pattern_single_ineq.sub(_wrap_raw_ineq, md)
+
+    # 13. Subscript variables outside math mode (e.g. a_i, a_j, w_i)
     def _wrap_subscript_var(m):
         prefix = md[: m.start()]
         if prefix.count("$") % 2 == 1:
@@ -546,10 +579,10 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
 
     md = re.sub(r"\b([a-zA-Z])_([ijkmn])\b", _wrap_subscript_var, md)
 
-    # 10. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
+    # 14. Fix powers of 10 without curly braces: 10^6 -> 10^{6}
     md = re.sub(r"10\^(\d+)", r"10^{\1}", md)
 
-    # 11. Single variables in common Vietnamese CP phrases
+    # 15. Single variables in common Vietnamese CP phrases
     md = re.sub(r"(?i)\bchứa\s+(số\s+nguyên\s+dương\s+)?n\b", r"chứa \1$n$", md)
     md = re.sub(r"(?i)\bchứa\s+n\s+số\b", r"chứa $n$ số", md)
     md = re.sub(r"(?i)\bgồm\s+n\s+số\b", r"gồm $n$ số", md)
@@ -558,11 +591,11 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"(?i)\bcủa\s+dãy\s+a\b", r"của dãy $a$", md)
     md = re.sub(r"\bchỉ\s+số\s+\(i,\s*j\)", r"chỉ số $(i, j)$", md)
 
-    # 12. Convert <= and >= to \le and \ge inside math mode
+    # 16. Convert <= and >= to \le and \ge inside math mode
     md = re.sub(r"(\$[^$\n]*?)(?:<=)(\s*[^$\n]*?\$)", r"\1\\le \2", md)
     md = re.sub(r"(\$[^$\n]*?)(?:>=)(\s*[^$\n]*?\$)", r"\1\\ge \2", md)
 
-    # 13. Clean double dollars inside single lines
+    # 17. Clean double dollars inside single lines
     lines = []
     for line in md.split("\n"):
         if not line.strip().startswith("$$") and not line.strip().endswith("$$"):
@@ -570,12 +603,15 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         lines.append(line)
     md = "\n".join(lines)
 
-    # 14. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
+    # 18. Fix accidental split words like 'c hia' -> 'chia'
+    md = re.sub(r"\bc\s+hia\b", "chia", md)
+
+    # 19. Safety cleanup: never allow $A_n$, $E_m$, $I_n$ (Vietnamese names/words).
     md = re.sub(r"\$A_n\$", "An", md)
     md = re.sub(r"\$E_m\$", "Em", md)
     md = re.sub(r"\$I_n\$", "In", md)
 
-    # 15. Ensure example table is a markdown table
+    # 20. Ensure example table is a markdown table
     md = format_sample_table(md, io_filename)
 
     return md
