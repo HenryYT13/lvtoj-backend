@@ -732,7 +732,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     if target_io:
         md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.INP`?", f"`{target_io}.INP`", md, flags=re.I)
         md = re.sub(r"`?<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI|BÀI|BAI|NAME)\s*>\.OUT`?", f"`{target_io}.OUT`", md, flags=re.I)
-        md = re.sub(r"<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI)\s*>", target_io, flags=re.I)
+        md = re.sub(r"<\s*(?:TÊN\s*BÀI|TEN\s*BAI|TÊN_BÀI|TEN_BAI|TÊN_FILE|TEN_FILE|MÃ_BÀI|MA_BAI)\s*>", target_io, md, flags=re.I)
 
     # 22. Capitalize all I/O filenames and wrap in backticks throughout the markdown
     # e.g. capso.inp -> `CAPSO.INP`, CAPSO.INP -> `CAPSO.INP`, TRANH.OUT -> `TRANH.OUT`
