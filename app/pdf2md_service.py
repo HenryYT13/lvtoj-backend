@@ -886,19 +886,24 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 """
 
     url = "https://api.groq.com/openai/v1/chat/completions"
-    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-120b"
+    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
     models_to_try = [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
         configured_model,
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
     ]
     candidates = []
     for m in models_to_try:
-        if m and "qwen" not in m.lower() and m not in candidates:
+        if m and m not in candidates:
             candidates.append(m)
 
+    keys_to_try = [k.strip() for k in str(api_key or "").split(",") if k.strip()]
+    if not keys_to_try:
+        keys_to_try = [api_key]
+
     last_error = "Không có kết quả từ các model"
-    for model_name in candidates:
+    for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
         payload = {
             "model": model_name,
             "messages": [
@@ -907,8 +912,9 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                     "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
                 }
             ],
+            "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 16384,
+            "max_tokens": 8192,
         }
         if "gpt-oss" in model_name:
             payload["reasoning_effort"] = "low"
@@ -918,7 +924,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
+                "Authorization": f"Bearer {current_key}",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             },
         )
@@ -933,7 +939,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 
                 cleaned = text_response.strip()
                 if not cleaned:
-                    print(f"Model {model_name} trả về nội dung rỗng, chuyển sang model dự phòng...")
+                    last_error = f"Model {model_name} trả về nội dung rỗng"
+                    print(f"{last_error}, chuyển sang model dự phòng...")
                     continue
 
                 if cleaned.startswith("```"):
@@ -972,7 +979,8 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                         pass
 
                 if not result:
-                    print(f"Model {model_name} trả về chuỗi không parse được JSON ({cleaned[:120]}), thử model tiếp...")
+                    last_error = f"Model {model_name} trả về chuỗi không parse được JSON ({cleaned[:120]})"
+                    print(f"{last_error}, thử model tiếp...")
                     continue
 
                 if isinstance(result, dict):
@@ -984,6 +992,11 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 else:
                     probs = []
                     exam_info_raw = {}
+
+                if not probs:
+                    last_error = f"Model {model_name} không trích xuất được bài tập nào"
+                    print(f"{last_error}, thử model tiếp...")
+                    continue
 
                 if probs:
                     heur = extract_exam_info_heuristic(full_text)

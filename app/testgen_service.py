@@ -183,18 +183,23 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
     configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
     models_to_try = [
         "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
         configured_model,
         "openai/gpt-oss-120b",
     ]
     candidates = []
     for m in models_to_try:
-        if m and "qwen" not in m.lower() and m not in candidates:
+        if m and m not in candidates:
             candidates.append(m)
+
+    keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip()]
+    if not keys_to_try:
+        keys_to_try = [key]
 
     last_error = "Không có phản hồi từ các model Groq"
     rate_limited_count = 0
 
-    for model_name in candidates:
+    for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
         payload = {
             "model": model_name,
             "messages": [
@@ -203,6 +208,7 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
                     "content": prompt,
                 }
             ],
+            "response_format": {"type": "json_object"},
             "temperature": 0.2,
             "max_tokens": 16384,
         }
@@ -214,7 +220,7 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {key}",
+                "Authorization": f"Bearer {current_key}",
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             },
         )
