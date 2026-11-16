@@ -716,7 +716,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     op = r"(?:<=|>=|(?<!<)<(?!br)|(?<!>)>(?!br)|\\le|\\ge)"
     chain_p = re.compile(rf"(?<!\$)\b({term}\s*{op}\s*{term}(?:\s*{op}\s*{term})*)\b(?!\$)")
     def _wrap_chain(m):
-        prefix = md[: m.start()]
+        prefix = m.string[: m.start()]
         if prefix.count("$") % 2 == 1:
             return m.group(0)
         s = m.group(1).replace("<=", r"\le ").replace(">=", r"\ge ")
@@ -741,7 +741,7 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
 
     # 16. Chains with commas like 1\le m, n\le 100 or 1 \le r, a, b \le 10^3
     def _wrap_comma_chain(m):
-        prefix = md[: m.start()]
+        prefix = m.string[: m.start()]
         if prefix.count("$") % 2 == 1:
             return m.group(0)
         s = m.group(0).strip().replace("<=", r"\le ").replace(">=", r"\ge ")
@@ -1201,50 +1201,54 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
         if api_key and str(api_key).strip().startswith("sk-"):
             deepseek_key = str(api_key).strip()
 
-        if not deepseek_key:
+        ds_keys = [k.strip() for k in str(deepseek_key).split(",") if k.strip()]
+        if not ds_keys:
             return None
 
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
         print(f"Đang bóc tách đề thi PDF bằng DeepSeek AI ({ds_model}) không giới hạn...")
-        try:
-            ds_payload = {
-                "model": ds_model,
-                "max_tokens": 8192,
-                "thinking": {"type": "disabled"},
-                "system": "Bạn là chuyên gia bóc tách đề thi tin học thành JSON hợp lệ. Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema yêu cầu.",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
-                    }
-                ],
-            }
-            ds_req = urllib.request.Request(
-                ds_url,
-                data=json.dumps(ds_payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": deepseek_key,
-                    "anthropic-version": "2023-06-01",
-                    "User-Agent": "curl/8.7.1",
-                },
-            )
-            with urllib.request.urlopen(ds_req, timeout=120) as resp:
-                ds_data = json.loads(resp.read().decode("utf-8"))
-                text_response = ""
-                for item in ds_data.get("content", []):
-                    if item.get("type") == "text":
-                        text_response = item.get("text", "")
-                        break
-                if text_response.strip():
-                    parsed_res = _parse_pdf2md_json_response(text_response, full_text)
-                    if parsed_res:
-                        print("✓ Bóc tách đề thi thành công bằng DeepSeek AI!")
-                        return parsed_res
-        except Exception as ds_err:
-            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}")
+
+        for cur_ds_key in ds_keys:
+            try:
+                ds_payload = {
+                    "model": ds_model,
+                    "max_tokens": 8192,
+                    "thinking": {"type": "disabled"},
+                    "system": "Bạn là chuyên gia bóc tách đề thi tin học thành JSON hợp lệ. Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema yêu cầu.",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
+                        }
+                    ],
+                }
+                ds_req = urllib.request.Request(
+                    ds_url,
+                    data=json.dumps(ds_payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": cur_ds_key,
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                )
+                with urllib.request.urlopen(ds_req, timeout=120) as resp:
+                    ds_data = json.loads(resp.read().decode("utf-8"))
+                    text_response = ""
+                    for item in ds_data.get("content", []):
+                        if item.get("type") == "text":
+                            text_response = item.get("text", "")
+                            break
+                    if text_response.strip():
+                        parsed_res = _parse_pdf2md_json_response(text_response, full_text)
+                        if parsed_res:
+                            print("✓ Bóc tách đề thi thành công bằng DeepSeek AI!")
+                            return parsed_res
+            except Exception as ds_err:
+                print(f"Lỗi khi gọi DeepSeek AI với key ...{cur_ds_key[-6:]}: {ds_err}")
+                continue
         return None
 
     # 2. Định nghĩa hàm gọi Groq API (Siêu tốc LPU 1-2 giây)

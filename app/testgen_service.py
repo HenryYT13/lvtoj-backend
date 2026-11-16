@@ -263,50 +263,54 @@ SCHEMA JSON TRẢ VỀ:
         if key and str(key).strip().startswith("sk-"):
             deepseek_key = str(key).strip()
 
-        if not deepseek_key:
+        ds_keys = [k.strip() for k in str(deepseek_key).split(",") if k.strip()]
+        if not ds_keys:
             return None
 
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
         print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model})...")
-        try:
-            ds_payload = {
-                "model": ds_model,
-                "max_tokens": 16384,
-                "thinking": {"type": "disabled"},
-                "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"solution_py\": \"...\", \"tests\": [...]}.",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": prompt,
-                    }
-                ],
-            }
-            ds_req = urllib.request.Request(
-                ds_url,
-                data=json.dumps(ds_payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": deepseek_key,
-                    "anthropic-version": "2023-06-01",
-                    "User-Agent": "curl/8.7.1",
-                },
-            )
-            with urllib.request.urlopen(ds_req, timeout=120) as resp:
-                ds_data = json.loads(resp.read().decode("utf-8"))
-                text_response = ""
-                for item in ds_data.get("content", []):
-                    if item.get("type") == "text":
-                        text_response = item.get("text", "")
-                        break
-                if text_response.strip():
-                    parsed_tests = _parse_tests_from_text(text_response)
-                    if parsed_tests:
-                        print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI!")
-                        return parsed_tests
-        except Exception as ds_err:
-            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}")
+
+        for cur_ds_key in ds_keys:
+            try:
+                ds_payload = {
+                    "model": ds_model,
+                    "max_tokens": 16384,
+                    "thinking": {"type": "disabled"},
+                    "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"solution_py\": \"...\", \"tests\": [...]}.",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": prompt,
+                        }
+                    ],
+                }
+                ds_req = urllib.request.Request(
+                    ds_url,
+                    data=json.dumps(ds_payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": cur_ds_key,
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                )
+                with urllib.request.urlopen(ds_req, timeout=120) as resp:
+                    ds_data = json.loads(resp.read().decode("utf-8"))
+                    text_response = ""
+                    for item in ds_data.get("content", []):
+                        if item.get("type") == "text":
+                            text_response = item.get("text", "")
+                            break
+                    if text_response.strip():
+                        parsed_tests = _parse_tests_from_text(text_response)
+                        if parsed_tests:
+                            print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI!")
+                            return parsed_tests
+            except Exception as ds_err:
+                print(f"Lỗi khi gọi DeepSeek AI với key ...{cur_ds_key[-6:]}: {ds_err}")
+                continue
         return None
 
     # 2. Định nghĩa hàm gọi Groq API (Siêu tốc LPU 1-2 giây)
