@@ -435,6 +435,8 @@ def extract_exam_info_heuristic(full_text: str) -> Dict:
         cat = "HSG THCS"
     elif any(k in header_lower for k in ["chọn đội tuyển", "đội tuyển hsg", "vòng 2", "đtqg"]):
         cat = "Chọn Đội tuyển"
+    elif any(k in header_lower for k in ["luyện đội tuyển", "đề luyện đội tuyển", "đề luyện tập", "luyện tập đội tuyển", "tập huấn"]):
+        cat = "Đề luyện Đội tuyển"
     elif any(k in header_lower for k in ["quốc gia", "hsgqg"]):
         cat = "HSG Quốc gia"
     elif any(k in header_lower for k in ["duyên hải", "dhbb"]):
@@ -919,6 +921,7 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
        "HSG THPT" (nếu là thi HSG cấp tỉnh/thành phố lớp 10, 11, 12 THPT)
        "HSG THCS" (nếu là thi HSG cấp huyện/tỉnh lớp 8, 9 THCS)
        "Chọn Đội tuyển" (nếu là chọn đội tuyển dự thi quốc gia, vòng 2)
+       "Đề luyện Đội tuyển" (nếu là đề luyện tập, đề tập huấn đội tuyển)
        "HSG Quốc gia" (nếu là thi HSGQG)
        "Duyên hải Bắc Bộ" (nếu là Duyên hải & ĐBB)
        "Trại hè Hùng Vương" (nếu là Trại hè Hùng Vương)
@@ -1159,6 +1162,7 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
        "HSG THPT" (nếu là HSG tỉnh/thành phố THPT, HSG cấp tỉnh)
        "HSG THCS" (nếu là HSG cấp huyện/tỉnh THCS, lớp 8, lớp 9)
        "Chọn Đội tuyển" (nếu là chọn ĐTQG dự thi quốc gia / quốc tế)
+       "Đề luyện Đội tuyển" (nếu là đề luyện tập, đề tập huấn đội tuyển)
        "Duyên hải Bắc Bộ" (nếu là Duyên hải & ĐBB)
        "Trại hè Hùng Vương" (nếu là Trại hè Hùng Vương)
        "Olympic 30/4" (nếu là Olympic 30/4)
