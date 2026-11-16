@@ -8,13 +8,28 @@ import urllib.request
 from typing import Dict, List, Optional
 
 try:
-    from .config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+    from .config import (
+        GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
+        GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+        DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
+        DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
+        DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+    )
 except ImportError:
     try:
-        from app.config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+        from app.config import (
+            GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
+            GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+            DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
+            DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
+            DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+        )
     except ImportError:
         _DEFAULT_GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
         _DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+        _DEFAULT_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+        _DEFAULT_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
+        _DEFAULT_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 
 
 def _parse_tests_from_text(raw_text: str) -> List[Dict]:
@@ -93,10 +108,10 @@ def generate_tests_with_groq(
     custom_prompt: Optional[str] = None,
     api_key: Optional[str] = None,
 ) -> List[Dict]:
-    """Generate test cases (input/output) from a problem statement using Groq API."""
-    key = api_key or os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+    """Generate test cases (input/output) from a problem statement using DeepSeek (unlimited) or Groq."""
+    key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROQ_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY or _DEFAULT_GROQ_API_KEY
     if not key:
-        raise ValueError("Thiếu GROQ_API_KEY. Hãy cấu hình GROQ_API_KEY trên server.")
+        raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
 
     if not statement_md or not statement_md.strip():
         raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
@@ -179,6 +194,54 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
 }}
 """
 
+    # 1. First priority: DeepSeek API (Unlimited tokens, no 429 rate limit)
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
+    if key and str(key).strip().startswith("sk-"):
+        deepseek_key = str(key).strip()
+
+    if deepseek_key:
+        ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
+        ds_url = ds_base.rstrip("/") + "/messages"
+        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
+        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model}) không giới hạn...")
+        try:
+            ds_payload = {
+                "model": ds_model,
+                "max_tokens": 16384,
+                "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"tests\": [...]}.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
+            }
+            ds_req = urllib.request.Request(
+                ds_url,
+                data=json.dumps(ds_payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": deepseek_key,
+                    "anthropic-version": "2023-06-01",
+                    "User-Agent": "curl/8.7.1",
+                },
+            )
+            with urllib.request.urlopen(ds_req, timeout=120) as resp:
+                ds_data = json.loads(resp.read().decode("utf-8"))
+                text_response = ""
+                for item in ds_data.get("content", []):
+                    if item.get("type") == "text":
+                        text_response = item.get("text", "")
+                        break
+                if text_response.strip():
+                    parsed_tests = _parse_tests_from_text(text_response)
+                    if parsed_tests:
+                        print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI!")
+                        return parsed_tests
+        except Exception as ds_err:
+            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}, chuyển sang dùng Groq...")
+
+    # 2. Secondary fallback: Groq API
     url = "https://api.groq.com/openai/v1/chat/completions"
     configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
     models_to_try = [
@@ -192,9 +255,10 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
         if m and m not in candidates:
             candidates.append(m)
 
-    keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip()]
+    keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
     if not keys_to_try:
-        keys_to_try = [key]
+        default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+        keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
 
     last_error = "Không có phản hồi từ các model Groq"
     rate_limited_count = 0

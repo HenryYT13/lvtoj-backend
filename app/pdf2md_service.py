@@ -10,13 +10,28 @@ from typing import Dict, List, Optional, Tuple
 import pypdf
 
 try:
-    from .config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+    from .config import (
+        GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
+        GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+        DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
+        DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
+        DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+    )
 except ImportError:
     try:
-        from app.config import GROQ_API_KEY as _DEFAULT_GROQ_API_KEY, GROQ_MODEL as _DEFAULT_GROQ_MODEL
+        from app.config import (
+            GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
+            GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+            DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
+            DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
+            DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+        )
     except ImportError:
         _DEFAULT_GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
         _DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+        _DEFAULT_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+        _DEFAULT_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
+        _DEFAULT_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 
 # Common Unicode math symbols to normalize
 MATH_TRANSLATIONS = str.maketrans({
@@ -914,6 +929,285 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 - Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
+def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[Dict]:
+    """Parse JSON response from LLM (DeepSeek or Groq) and post-process problems."""
+    cleaned = text_response.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+
+    result = None
+    for cand in [
+        cleaned,
+        re.sub(r'\\(?![\\"/bfnrt]|u[0-9a-fA-F]{4})', r"\\\\", cleaned),
+        re.sub(r'\\(?![\\"/bfnrt])', r"\\\\", cleaned),
+    ]:
+        try:
+            result = json.loads(cand)
+            if result:
+                break
+        except Exception:
+            pass
+
+    if not result:
+        return None
+
+    if isinstance(result, dict):
+        probs = result.get("problems", [])
+        exam_info_raw = result.get("exam_info", {})
+    elif isinstance(result, list):
+        probs = result
+        exam_info_raw = {}
+    else:
+        probs = []
+        exam_info_raw = {}
+
+    if not probs:
+        return None
+
+    heur = extract_exam_info_heuristic(full_text)
+    groq_year = exam_info_raw.get("year")
+    actual_year = None
+    if groq_year:
+        try:
+            gy = int(groq_year)
+            if str(gy) in full_text:
+                actual_year = gy
+        except Exception:
+            pass
+    if not actual_year:
+        actual_year = heur["year"]
+
+    exam_info = {
+        "title": exam_info_raw.get("title") or heur["title"],
+        "category": exam_info_raw.get("category") or heur["category"],
+        "year": actual_year,
+        "organizer": exam_info_raw.get("organizer") or heur["organizer"],
+        "scope": exam_info_raw.get("scope") or heur["scope"],
+    }
+
+    for p in probs:
+        raw_md = str(p.get("markdown", "") or "")
+        iter_u = 0
+        while "\\n" in raw_md and iter_u < 5:
+            raw_md = raw_md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+            iter_u += 1
+
+        c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
+        raw_title = str(p.get("title") or "").strip()
+        clean_title = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", raw_title, flags=re.I)
+        clean_title = re.sub(r"\s+([.:])", r"\1", clean_title)
+        clean_title = re.sub(r"\s*-\s*", " - ", clean_title)
+        clean_title = re.sub(r"\s{2,}", " ", clean_title)
+        clean_title = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", clean_title).strip()
+
+        diff = str(p.get("difficulty", "easy")).lower().strip()
+        if diff not in ["easy", "medium", "hard"]:
+            diff = "easy"
+        cat = str(p.get("category", "")).strip()
+        if not cat or cat in ["Chưa phân loại", "Toán học", "Mảng & Chuỗi", "Quy hoạch động"]:
+            cat = exam_info["category"]
+
+        yr = actual_year
+
+        p["code"] = c
+        p["title"] = clean_title or raw_title or c
+        p["difficulty"] = diff
+        p["category"] = cat
+        p["year"] = yr
+        p["tags"] = f"{yr}, {exam_info['organizer']}, {cat}"
+        p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
+        p["markdown"] = sanitize_markdown_output(raw_md, p["io_filename"])
+
+    return {
+        "exam_info": exam_info,
+        "problems": probs,
+    }
+
+
+def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
+    """Call DeepSeek (unlimited) or Groq to parse extracted contest PDF text."""
+    reader = pypdf.PdfReader(pdf_path)
+    full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    if not full_text.strip():
+        raise ValueError("Không trích xuất được văn bản từ PDF; Groq/DeepSeek không nhận PDF scan chưa OCR")
+
+    # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
+    full_text = normalize_pdf_text(full_text)
+
+    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
+Nhiệm vụ của bạn:
+1. Đọc toàn bộ nội dung PDF đề thi.
+2. Tách từng bài thi (Bài 1, Bài 2, Bài 3, Bài 4... hoặc Câu 1, Câu 2...).
+3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh tuân thủ tuyệt đối các quy tắc sau:
+
+QUY TẮC 1 - GIỮ NGUYÊN 100% VĂN BẢN GỐC, TUYỆT ĐỐI KHÔNG TÓM TẮT:
+- Giữ nguyên 100% từng câu chữ, toàn bộ mô tả, câu chuyện mở đầu của đề bài (ví dụ: 'Tài là học sinh giỏi toán và ham học hỏi...'). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay tự ý viết lại lời dẫn.
+- BẮT BUỘC đặt toàn bộ phần dẫn truyện / bối cảnh này ngay dưới tiêu đề `### [Tiêu đề gốc]`, TRƯỚC tiêu đề `#### Yêu cầu`. TUYỆT ĐỐI KHÔNG ĐƯỢC BỎ QUA câu chuyện dẫn nhập hoặc nhập nó vào Yêu cầu.
+- Giữ nguyên toàn bộ các mục: Lời dẫn, Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Ràng buộc / Giới hạn / Subtask.
+
+QUY TẮC 2 - CÔNG THỨC TOÁN LATEX KATEX CHUẨN XÁC:
+- MỌI biến số, công thức, số mũ, dãy số, bất đẳng thức PHẢI được bọc trong LaTeX math `$ ... $`:
+  + Biến đơn và biểu thức: `$n$`, `$m$`, `$k$`, `$i$`, `$j$`, `$a_i$`, `$a_j$`, `$a_i + a_j$`, `$1 \le i < j \le n$`, `$1 \le a_i \le 10^6$`.
+  + Dãy số: `$a_1, a_2, \dots, a_n$` (TUYỆT ĐỐI KHÔNG viết dạng chữ thường như a1, a_2, ..., an).
+  + Lũy thừa: `$10^3$`, `$10^6$`, `$10^9$`, `$10^{12}$`, `$10^{18}$`.
+  + Phép toán: `$1 < n \le 10^6$`, `$k \times k$`, `$m \times n$`.
+- TUYỆT ĐỐI KHÔNG chuyển đổi tên người hoặc từ ngữ tiếng Việt như "An", "Em", "In", "Nam", "Lan" thành công thức toán như `$A_n$` hay `$E_m$`.
+
+QUY TẮC 3 - CẤU TRÚC ĐỊNH DẠNG TỪNG BÀI:
+Mỗi bài gồm đầy đủ các mục theo thứ tự:
+### [Tiêu đề chuẩn, ví dụ: ### Bài 1: Cặp số đặc biệt]
+
+*QUY TẮC BẮT BUỘC VỀ TIÊU ĐỀ BÀI:*
+- TUYỆT ĐỐI KHÔNG đưa số điểm (ví dụ: '(4 điểm)', '(4,0 điểm)', '(3 điểm)', '(4đ)') vào dòng tiêu đề `### Bài X...` hay vào trường "title".
+- Tiêu đề CHỈ gồm số thứ tự bài và tên bài, ngăn cách bằng dấu hai chấm ':'. Ví dụ: `### Bài 1: Cặp số đặc biệt` hoặc `### Bài 2: Bánh kem` (TUYỆT ĐỐI KHÔNG viết `### Bài 1 (4 điểm): ...`).
+
+[Toàn bộ văn bản mô tả, câu chuyện đề bài từ bản gốc giữ nguyên 100%]
+
+#### Yêu cầu
+[Yêu cầu chi tiết của bài toán]
+
+#### Dữ liệu vào
+[Mô tả chi tiết cấu trúc dữ liệu vào của bài theo đúng đề gốc. Nếu đề bài yêu cầu đọc từ file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.INP` cho bài CAPSO, `TRANH.INP` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu đọc từ luồng chuẩn thì ghi: Đọc từ bàn phím chuẩn (stdin)]
+
+#### Kết quả
+[Mô tả chi tiết cấu trúc kết quả ra của bài theo đúng đề gốc. Nếu đề bài yêu cầu ghi ra file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.OUT` cho bài CAPSO, `TRANH.OUT` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu ghi ra luồng chuẩn thì ghi: Ghi ra màn hình chuẩn (stdout)]
+
+#### Ví dụ
+BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
+(Cột tiêu đề bắt buộc dùng đúng tên file thực tế của từng bài tương ứng, ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, `TRANH.INP` và `TRANH.OUT` cho bài TRANH; nếu bài dùng stdin/stdout thì ghi `stdin` và `stdout`)
+| `CAPSO.INP` | `CAPSO.OUT` | Giải thích |
+| :- | :- | :- |
+| 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
+| 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
+
+*LƯU Ý BẢNG VÍ DỤ:*
+- Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
+- Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
+- Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, hoặc `stdin` và `stdout` nếu dùng luồng chuẩn).
+
+#### Giới hạn
+[Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
+- **60% số điểm:** Tương ứng số test có $1 < n \le 10^3$.
+- **40% số điểm:** Tương ứng số test khác có $10^3 < n \le 10^6$.
+
+*LƯU Ý ĐẶC BIỆT VỀ RÀNG BUỘC:* Phần Ràng buộc / Subtask của bài có thể nằm ở trang sau trong PDF, BẮT BUỘC PHẢI lấy đầy đủ đưa vào mục `#### Giới hạn` của bài đó, KHÔNG ĐƯỢC BỎ SÓT!
+
+QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM THI):
+1. Thông tin kỳ thi (exam_info):
+   - Đọc kỹ phần tiêu đề / mở đầu của đề thi trong PDF để trích xuất:
+     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025", "HSG12 Bắc Ninh 2025", "Chọn ĐTQG Đà Nẵng 2025").
+     + "category": Đợt thi chuẩn, BẮT BUỘC chọn 1 trong các giá trị:
+       "Tuyển sinh 10 Chuyên" (nếu là thi vào 10 chuyên Tin)
+       "HSG THPT" (nếu là HSG tỉnh/thành phố THPT, HSG cấp tỉnh)
+       "HSG THCS" (nếu là HSG cấp huyện/tỉnh THCS, lớp 8, lớp 9)
+       "Chọn Đội tuyển" (nếu là chọn ĐTQG dự thi quốc gia / quốc tế)
+       "Duyên hải Bắc Bộ" (nếu là Duyên hải & ĐBB)
+       "Trại hè Hùng Vương" (nếu là Trại hè Hùng Vương)
+       "Olympic 30/4" (nếu là Olympic 30/4)
+       "Tin học trẻ" (nếu là Tin học trẻ)
+       "Khác"
+     + "year": Năm thi (số nguyên, ví dụ: 2025, 2024, 2023...).
+       QUY TẮC BẮT BUỘC VỀ NĂM THI:
+       - Nếu đề ghi "Năm học 2024 - 2025" (hoặc 2024-2025) -> BẮT BUỘC lấy năm kết thúc là 2025.
+       - Nếu đề ghi "Năm học 2023 - 2024" (hoặc 2023-2024) -> BẮT BUỘC lấy năm kết thúc là 2024.
+       - Nếu đề ghi "Năm học 2025 - 2026" (hoặc 2025-2026) -> lấy 2026.
+       - TUYỆT ĐỐI KHÔNG tự suy diễn năm 2026 khi văn bản đề thi ghi năm học 2024-2025. Chỉ lấy năm có trong đề.
+     + "organizer": Nơi tổ chức / Tỉnh thành (ví dụ: "Bắc Ninh", "Hải Phòng", "Quảng Ninh", "Hà Nội"...).
+     + "scope": Phạm vi (thường trùng với organizer hoặc "Toàn quốc").
+
+2. Với từng bài tập (problems):
+   - "code": Mã bài viết hoa không dấu (ví dụ: "CAPSO", "TRANH", "THUONG").
+   - "io_filename": Tên file không có đuôi .INP/.OUT, BẮT BUỘC VIẾT HOA TOÀN BỘ (ví dụ: "CAPSO", "TRANH", "THUONG").
+   - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
+   - "year": Năm thi của đề (ví dụ: 2025).
+   - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
+   - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2025, Bắc Ninh, HSG").
+
+QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
+Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
+{
+  "exam_info": {
+    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025",
+    "category": "Tuyển sinh 10 Chuyên",
+    "year": 2025,
+    "organizer": "Bắc Ninh",
+    "scope": "Bắc Ninh"
+  },
+  "problems": [
+    {
+      "code": "CAPSO",
+      "title": "Cặp số đặc biệt",
+      "io_filename": "CAPSO",
+      "difficulty": "easy",
+      "category": "Tuyển sinh 10 Chuyên",
+      "year": 2025,
+      "tags": "2025, Bắc Ninh, TS10",
+      "points": 30.0,
+      "markdown": "### Bài 1: Cặp số đặc biệt\\n\\n..."
+    }
+  ]
+}
+- Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
+"""
+
+    # 1. First priority: DeepSeek API (Unlimited tokens, no 429 rate limit)
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
+    if api_key and str(api_key).strip().startswith("sk-"):
+        deepseek_key = str(api_key).strip()
+
+    if deepseek_key:
+        ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
+        ds_url = ds_base.rstrip("/") + "/messages"
+        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
+        print(f"Đang bóc tách đề thi PDF bằng DeepSeek AI ({ds_model}) không giới hạn...")
+        try:
+            ds_payload = {
+                "model": ds_model,
+                "max_tokens": 8192,
+                "system": "Bạn là chuyên gia bóc tách đề thi tin học thành JSON hợp lệ. Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema yêu cầu.",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"{prompt}\n\nNội dung PDF:\n---\n{full_text}\n---",
+                    }
+                ],
+            }
+            ds_req = urllib.request.Request(
+                ds_url,
+                data=json.dumps(ds_payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": deepseek_key,
+                    "anthropic-version": "2023-06-01",
+                    "User-Agent": "curl/8.7.1",
+                },
+            )
+            with urllib.request.urlopen(ds_req, timeout=120) as resp:
+                ds_data = json.loads(resp.read().decode("utf-8"))
+                text_response = ""
+                for item in ds_data.get("content", []):
+                    if item.get("type") == "text":
+                        text_response = item.get("text", "")
+                        break
+                if text_response.strip():
+                    parsed_res = _parse_pdf2md_json_response(text_response, full_text)
+                    if parsed_res:
+                        print("✓ Bóc tách đề thi thành công bằng DeepSeek AI!")
+                        return parsed_res
+        except Exception as ds_err:
+            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}, chuyển sang dùng Groq...")
+
+    # 2. Secondary fallback: Groq API
     url = "https://api.groq.com/openai/v1/chat/completions"
     configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
     models_to_try = [
@@ -927,9 +1221,10 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
         if m and m not in candidates:
             candidates.append(m)
 
-    keys_to_try = [k.strip() for k in str(api_key or "").split(",") if k.strip()]
+    keys_to_try = [k.strip() for k in str(api_key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
     if not keys_to_try:
-        keys_to_try = [api_key]
+        default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+        keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
 
     last_error = "Không có kết quả từ các model"
     for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
@@ -966,128 +1261,14 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 if not text_response.strip() and choice.get("message", {}).get("reasoning"):
                     text_response = choice["message"]["reasoning"]
 
-                cleaned = text_response.strip()
-                if not cleaned:
-                    last_error = f"Model {model_name} trả về nội dung rỗng"
-                    print(f"{last_error}, chuyển sang model dự phòng...")
-                    continue
+                if text_response.strip():
+                    parsed_res = _parse_pdf2md_json_response(text_response, full_text)
+                    if parsed_res:
+                        return parsed_res
 
-                if cleaned.startswith("```"):
-                    lines = cleaned.splitlines()
-                    if lines and lines[0].startswith("```"):
-                        lines = lines[1:]
-                    if lines and lines[-1].startswith("```"):
-                        lines = lines[:-1]
-                    cleaned = "\n".join(lines).strip()
-
-                start = cleaned.find("{")
-                end = cleaned.rfind("}")
-                if start != -1 and end != -1 and end > start:
-                    cleaned = cleaned[start : end + 1]
-
-                result = None
-                try:
-                    result = json.loads(cleaned)
-                except Exception:
-                    pass
-
-                if result is None:
-                    # Repair unescaped LaTeX backslashes that are not valid JSON escape sequences (\", \\, \/, \b, \f, \n, \r, \t, \uXXXX)
-                    repaired = re.sub(r'\\(?![\\"/bfnrt]|u[0-9a-fA-F]{4})', r"\\\\", cleaned)
-                    try:
-                        result = json.loads(repaired)
-                    except Exception:
-                        pass
-
-                if result is None:
-                    # Repair all backslashes that are not followed by valid JSON escape chars
-                    repaired2 = re.sub(r'\\(?![\\"/bfnrt])', r"\\\\", cleaned)
-                    try:
-                        result = json.loads(repaired2)
-                    except Exception:
-                        pass
-
-                if not result:
-                    last_error = f"Model {model_name} trả về chuỗi không parse được JSON ({cleaned[:120]})"
-                    print(f"{last_error}, thử model tiếp...")
-                    continue
-
-                if isinstance(result, dict):
-                    probs = result.get("problems", [])
-                    exam_info_raw = result.get("exam_info", {})
-                elif isinstance(result, list):
-                    probs = result
-                    exam_info_raw = {}
-                else:
-                    probs = []
-                    exam_info_raw = {}
-
-                if not probs:
-                    last_error = f"Model {model_name} không trích xuất được bài tập nào"
-                    print(f"{last_error}, thử model tiếp...")
-                    continue
-
-                if probs:
-                    heur = extract_exam_info_heuristic(full_text)
-                    groq_year = exam_info_raw.get("year")
-                    actual_year = None
-                    if groq_year:
-                        try:
-                            gy = int(groq_year)
-                            # Only accept Groq's year if it actually appears in full_text
-                            if str(gy) in full_text:
-                                actual_year = gy
-                        except Exception:
-                            pass
-                    if not actual_year:
-                        actual_year = heur["year"]
-
-                    exam_info = {
-                        "title": exam_info_raw.get("title") or heur["title"],
-                        "category": exam_info_raw.get("category") or heur["category"],
-                        "year": actual_year,
-                        "organizer": exam_info_raw.get("organizer") or heur["organizer"],
-                        "scope": exam_info_raw.get("scope") or heur["scope"],
-                    }
-
-                    for p in probs:
-                        # Unescape literal "\n" if present from JSON serialization
-                        raw_md = str(p.get("markdown", "") or "")
-                        iter_u = 0
-                        while "\\n" in raw_md and iter_u < 5:
-                            raw_md = raw_md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
-                            iter_u += 1
-
-                        c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
-                        raw_title = str(p.get("title") or "").strip()
-                        clean_title = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", raw_title, flags=re.I)
-                        clean_title = re.sub(r"\s+([.:])", r"\1", clean_title)
-                        clean_title = re.sub(r"\s*-\s*", " - ", clean_title)
-                        clean_title = re.sub(r"\s{2,}", " ", clean_title)
-                        clean_title = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", clean_title).strip()
-
-                        diff = str(p.get("difficulty", "easy")).lower().strip()
-                        if diff not in ["easy", "medium", "hard"]:
-                            diff = "easy"
-                        cat = str(p.get("category", "")).strip()
-                        if not cat or cat in ["Chưa phân loại", "Toán học", "Mảng & Chuỗi", "Quy hoạch động"]:
-                            cat = exam_info["category"]
-
-                        yr = actual_year
-
-                        p["code"] = c
-                        p["title"] = clean_title or raw_title or c
-                        p["difficulty"] = diff
-                        p["category"] = cat
-                        p["year"] = yr
-                        p["tags"] = f"{yr}, {exam_info['organizer']}, {cat}"
-                        p["io_filename"] = normalize_io_slug(p.get("io_filename"), c)
-                        p["markdown"] = sanitize_markdown_output(raw_md, p["io_filename"])
-
-                    return {
-                        "exam_info": exam_info,
-                        "problems": probs,
-                    }
+                last_error = f"Model {model_name} không trích xuất được bài tập nào"
+                print(f"{last_error}, chuyển sang model dự phòng...")
+                continue
         except urllib.error.HTTPError as e:
             error_body = ""
             try:
@@ -1105,7 +1286,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
             last_error = f"Model {model_name}: {str(e)}"
             continue
 
-    raise RuntimeError(f"Lỗi khi gọi Groq API: {last_error}")
+    raise RuntimeError(f"Lỗi khi gọi AI trích xuất PDF: {last_error}")
 
 
 def convert_pdf_to_markdown_files(
@@ -1122,12 +1303,12 @@ def convert_pdf_to_markdown_files(
 
     os.makedirs(output_dir, exist_ok=True)
 
-    # Groq is required for PDF extraction; there is no offline fallback.
-    key = api_key or os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+    # DeepSeek or Groq is used for PDF extraction
+    key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROQ_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY or _DEFAULT_GROQ_API_KEY
     if not key:
-        raise ValueError("Thiếu GROQ_API_KEY. Hãy cấu hình GROQ_API_KEY trên server hoặc nhập API key khi tải PDF.")
+        raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
 
-    print("Đang phân tích PDF bằng Groq AI...")
+    print("Đang phân tích PDF bằng AI...")
     extraction_res = extract_pdf_with_groq(pdf_path, key)
     if isinstance(extraction_res, dict):
         exam_info = extraction_res.get("exam_info", {})
