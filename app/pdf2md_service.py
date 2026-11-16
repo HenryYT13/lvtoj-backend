@@ -49,7 +49,7 @@ POWERS_OF_10 = [18, 15, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2]
 
 
 def clean_pdf_noise(text: str) -> str:
-    """Remove header/footer artifacts, page numbers, and contest meta lines."""
+    """Remove footer artifacts, page numbers, and repetitive noise while keeping contest metadata."""
     lines = text.split("\n")
     cleaned = []
     for line in lines:
@@ -60,17 +60,7 @@ def clean_pdf_noise(text: str) -> str:
         # Drop page numbers e.g. "Trang 1/4", "Trang 1 / 6", "Page 2"
         if re.search(r"^(?:Trang|Page)\s*\d+\s*(?:/\s*\d+)?\s*$", stripped, re.I):
             continue
-        # Drop running contest headers / footers
-        if re.search(r"^Môn\s*thi:\s*.*", stripped, re.I):
-            continue
-        if re.search(r"^KỲ\s*THI\s*TUYỂN\s*SINH.*", stripped, re.I):
-            continue
-        if re.search(r"^SỞ\s*GIÁO\s*DỤC\s*VÀ\s*ĐÀO\s*TẠO.*", stripped, re.I):
-            continue
-        if re.search(r"^ĐỀ\s*(?:THI\s*)?CHÍNH\s*THỨC.*", stripped, re.I):
-            continue
-        if re.search(r"^NĂM\s*HỌC\s*20\d\d.*", stripped, re.I):
-            continue
+        # Drop student info and exam proctor instructions (keep contest title, subject, year, province)
         if re.search(r"^Thời\s*gian\s*làm\s*bài:.*", stripped, re.I):
             continue
         if re.search(r"^\(Đề\s*thi\s*này\s*có\s*\d+\s*trang\)", stripped, re.I):
@@ -629,25 +619,44 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"`([A-Za-z0-9_-]+)\.(INP|OUT|inp|out|ans)`", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
     md = re.sub(r"(?<!`)\b([A-Za-z0-9_-]+)\.(INP|OUT|inp|out)\b(?!`)", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
 
-    # 5b. Strip score notation from H3 heading line: "### Bài 1 (4 điểm): Cặp số" -> "### Bài 1: Cặp số"
-    def _strip_score_from_h3(line):
-        if not line.startswith("###"):
-            return line
-        s = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", line, flags=re.I)
-        s = re.sub(r"\s+([.:])", r"\1", s)
-        s = re.sub(r"\s*-\s*", " - ", s)
-        s = re.sub(r"\s{2,}", " ", s)
-        s = re.sub(r"^(###\s*(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", s)
-        return s.strip()
+    # 5b. Strip score notation and standardize H3 title line
+    lines = md.splitlines()
+    if lines:
+        first_line = lines[0].strip()
+        m_h = re.match(
+            r"^(?:###\s*)?(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*0?(\d+)[^:\n\.]*[\.:\)]\s*([^\n]+)",
+            first_line,
+            re.I,
+        )
+        if m_h:
+            num = m_h.group(1)
+            name = m_h.group(2).strip()
+            name = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", name, flags=re.I)
+            name = re.sub(r"\s+([.:])", r"\1", name).strip()
+            name = re.sub(r"^[-–—:\.]\s*", "", name).strip()
+            lines[0] = f"### Bài {num}: {name}"
+        elif not first_line.startswith("###") and first_line:
+            lines[0] = f"### {first_line}"
 
-    md = "\n".join(_strip_score_from_h3(l) for l in md.splitlines())
+        def _clean_heading(l):
+            if not l.startswith("###"):
+                return l
+            s = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", l, flags=re.I)
+            s = re.sub(r"\s+([.:])", r"\1", s)
+            s = re.sub(r"\s*-\s*", " - ", s)
+            s = re.sub(r"\s{2,}", " ", s)
+            s = re.sub(r"^(###\s*(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", s)
+            return s.strip()
+
+        lines = [_clean_heading(l) for l in lines]
+        md = "\n".join(lines)
 
     # 6. Standardize H4 headings: Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Giới hạn
-    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Yêu cầu\n", md)
-    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Dữ liệu vào\n", md)
-    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Kết quả\n", md)
-    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Ví dụ|VÍ DỤ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Ví dụ\n", md)
-    md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC|Subtasks?|SUBTASKS?)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Giới hạn\n", md)
+    md = re.sub(r"(?m)^\s*(?:#{2,4}\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Yêu cầu\n", md)
+    md = re.sub(r"(?m)^\s*(?:#{2,4}\s*|\*\*)?(Dữ liệu vào|Dữ liệu|DỮ LIỆU VÀO|DỮ LIỆU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Dữ liệu vào\n", md)
+    md = re.sub(r"(?m)^\s*(?:#{2,4}\s*|\*\*)?(Kết quả ra|Kết quả|KẾT QUẢ RA|KẾT QUẢ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Kết quả\n", md)
+    md = re.sub(r"(?m)^\s*(?:#{2,4}\s*|\*\*)?(Ví dụ|VÍ DỤ)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Ví dụ\n", md)
+    md = re.sub(r"(?m)^\s*(?:#{2,4}\s*|\*\*)?(Giới hạn|Ràng buộc|GIỚI HẠN|RÀNG BUỘC|Subtasks?|SUBTASKS?)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Giới hạn\n", md)
 
     # Remove duplicate "Ví dụ:" right below "#### Ví dụ"
     md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
@@ -977,7 +986,10 @@ def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[
     heur = extract_exam_info_heuristic(full_text)
     groq_year = exam_info_raw.get("year")
     actual_year = None
-    if groq_year:
+    # Prioritize heuristic year extracted directly from regex in header (e.g. 2024 - 2025 -> 2025)
+    if heur.get("year"):
+        actual_year = int(heur["year"])
+    elif groq_year:
         try:
             gy = int(groq_year)
             if str(gy) in full_text:
@@ -985,7 +997,7 @@ def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[
         except Exception:
             pass
     if not actual_year:
-        actual_year = heur["year"]
+        actual_year = 2025
 
     exam_info = {
         "title": exam_info_raw.get("title") or heur["title"],
@@ -1174,6 +1186,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
             ds_payload = {
                 "model": ds_model,
                 "max_tokens": 8192,
+                "thinking": {"type": "disabled"},
                 "system": "Bạn là chuyên gia bóc tách đề thi tin học thành JSON hợp lệ. Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema yêu cầu.",
                 "messages": [
                     {

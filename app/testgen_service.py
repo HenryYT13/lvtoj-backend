@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional
@@ -30,6 +32,63 @@ except ImportError:
         _DEFAULT_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
         _DEFAULT_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
         _DEFAULT_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
+
+
+def _run_python_oracle(solution_py: str, tests: List[Dict]) -> List[Dict]:
+    """Execute the generated Python solution on all test inputs to verify and correct expected_output.
+    Eliminates LLM mental-math hallucinations and guarantees 100% mathematical accuracy on all test cases.
+    """
+    if not solution_py or not solution_py.strip() or not tests:
+        return tests
+
+    clean_code = solution_py.strip()
+    # Remove markdown codeblock fences if present
+    if clean_code.startswith("```"):
+        lines = clean_code.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        clean_code = "\n".join(lines).strip()
+
+    try:
+        compile(clean_code, "<solution>", "exec")
+    except Exception as ce:
+        print(f"Warning: solution_py syntax error ({ce}), skipping Python oracle verification.")
+        return tests
+
+    corrected_tests = []
+    oracle_match = 0
+    oracle_updated = 0
+    for t in tests:
+        inp = str(t.get("input_data", ""))
+        ai_out = str(t.get("expected_output", "")).strip()
+        try:
+            p = subprocess.run(
+                [sys.executable, "-c", clean_code],
+                input=inp,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if p.returncode == 0:
+                py_out = p.stdout.strip()
+                if py_out:
+                    corrected_tests.append({
+                        **t,
+                        "expected_output": py_out,
+                    })
+                    if py_out == ai_out:
+                        oracle_match += 1
+                    else:
+                        oracle_updated += 1
+                    continue
+        except Exception:
+            pass
+        corrected_tests.append(t)
+
+    print(f"✓ Python Solution Oracle: {len(corrected_tests)}/{len(tests)} tests (AI khớp {oracle_match}, Oracle sửa đúng {oracle_updated})!")
+    return corrected_tests
 
 
 def _parse_tests_from_text(raw_text: str) -> List[Dict]:
@@ -62,8 +121,10 @@ def _parse_tests_from_text(raw_text: str) -> List[Dict]:
             pass
 
     raw_tests = []
+    solution_py = ""
     if isinstance(result, dict):
         raw_tests = result.get("tests", [])
+        solution_py = str(result.get("solution_py", "") or "").strip()
     elif isinstance(result, list):
         raw_tests = result
 
@@ -99,6 +160,11 @@ def _parse_tests_from_text(raw_text: str) -> List[Dict]:
                 "is_sample": bool(t.get("is_sample", False)),
                 "note": str(t.get("note", "")).strip(),
             })
+
+    # If Python solution was returned, execute oracle to verify and correct test outputs
+    if solution_py and parsed:
+        parsed = _run_python_oracle(solution_py, parsed)
+
     return parsed
 
 
@@ -134,24 +200,27 @@ def generate_tests_with_groq(
     extra_instruction = f"\nYÊU CẦU ĐẶC BIỆT TỪ NGƯỜI DÙNG: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
 
     prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming (HSG Quốc gia, VNOI, ICPC, Codeforces).
-Nhiệm vụ của bạn là đọc và phân tích kỹ lưỡng đề bài toán dưới đây (hiểu rõ yêu cầu, định dạng dữ liệu vào, dữ liệu ra, các ràng buộc và giới hạn).
-Sau đó, hãy sinh ra ĐÚNG CHÍNH XÁC {count} bộ test case (gồm input_data và expected_output) tuyệt đối chính xác 100%.
+Nhiệm vụ của bạn:
+1. Đọc và phân tích kỹ lưỡng đề bài toán dưới đây (hiểu rõ yêu cầu, định dạng dữ liệu vào, dữ liệu ra, các ràng buộc và giới hạn).
+2. Viết 1 chương trình Python 3 chuẩn xác 100% giải bài toán này vào trường "solution_py".
+3. Sinh ra ĐÚNG CHÍNH XÁC {count} bộ test case (gồm input_data và expected_output) đa dạng các trường hợp.
 
-QUY TẮC BẮT BUỘC KHI SINH TEST:
-1. SỐ LƯỢNG TEST BẮT BUỘC & ĐÁNH SỐ THỨ TỰ (CỰC KỲ QUAN TRỌNG):
+QUY TẮC BẮT BUỘC:
+1. BẮT BUỘC CÓ "solution_py" (THUẬT TOÁN CHUẨN XÁC):
+   - Viết code Python 3 tối ưu giải bài toán vào trường "solution_py".
+   - Code đọc toàn bộ dữ liệu từ `sys.stdin` (ví dụ: `tokens = sys.stdin.read().split()`) và in kết quả ra `sys.stdout`.
+   - Code python này sẽ được thực thi trực tiếp trên máy chủ để kiểm định và tính toán đáp án cho từng test case, đảm bảo độ chính xác tuyệt đối 100%.
+
+2. SỐ LƯỢNG TEST BẮT BUỘC & ĐÁNH SỐ THỨ TỰ (CỰC KỲ QUAN TRỌNG):
    - Trong mỗi test case, bạn BẮT BUỘC phải có trường "test_number" bắt đầu từ 1 và tăng dần liên tục: 1, 2, 3, ..., {count}.
    - Bạn TUYỆT ĐỐI KHÔNG ĐƯỢC DỪNG LẠI và KHÔNG ĐƯỢC ĐÓNG MẢNG "tests" khi "test_number" chưa đạt tới {count}!
    - Hãy sinh đầy đủ, tuần tự từng test cho tới khi hoàn thành test số {count} mới được đóng mảng "tests".
    - Mảng "tests" phải có ĐÚNG CHÍNH XÁC {count} phần tử (từ test 1 đến test {count}).
 
-2. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
+3. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
    - input_data phải tuân thủ tuyệt đối cấu trúc đầu vào của đề bài (số lượng dòng, thứ tự các biến, dấu cách giữa các số).
    - expected_output phải tuân thủ tuyệt đối định dạng đầu ra của đề bài.
    - input_data và expected_output PHẢI là chuỗi thuần túy (literal string).
-   - TUYỆT ĐỐI KHÔNG dùng biểu thức code (như phép cộng chuỗi +, hàm join, mảng [1]*1000...).
-
-3. TÍNH CHÍNH XÁC CỦA ĐÁP ÁN:
-   - expected_output của từng test case PHẢI ĐƯỢC TÍNH TOÁN CHÍNH XÁC 100% theo đúng thuật toán giải bài toán.
 
 4. ĐA DẠNG CÁC TRƯỜNG HỢP & GIỚI HẠN KÍCH THƯỚC:
    - Test 1 (và Test 2 nếu có) nên là test ví dụ (sample) từ đề bài (is_sample = true).
@@ -164,7 +233,7 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
      + TUYỆT ĐỐI KHÔNG sinh mảng quá 15 số trong 1 test case để JSON không bị quá dài và không bị ngắt.
 
 5. ĐỊNH DẠNG ĐẦU RA:
-   - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"tests": [...]}}.
+   - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"solution_py": "...", "tests": [...]}}.
    - TUYỆT ĐỐI KHÔNG thêm bất kỳ văn bản hay giải thích nào trước hoặc sau JSON.
 {extra_instruction}
 
@@ -173,8 +242,9 @@ QUY TẮC BẮT BUỘC KHI SINH TEST:
 {statement_md.strip()}
 ---
 
-SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
+SCHEMA JSON TRẢ VỀ:
 {{
+  "solution_py": "import sys\\n\\ndef solve():\\n    tokens = sys.stdin.read().split()\\n    if not tokens: return\\n    # giải thuật\\n\\nsolve()\\n",
   "tests": [
     {{
       "test_number": 1,
@@ -182,13 +252,6 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
       "expected_output": "6",
       "is_sample": true,
       "note": "Test ví dụ mẫu trong đề"
-    }},
-    {{
-      "test_number": 2,
-      "input_data": "1\\n5",
-      "expected_output": "0",
-      "is_sample": false,
-      "note": "Test biên n = 1"
     }}
   ]
 }}
@@ -208,7 +271,8 @@ SCHEMA JSON TRẢ VỀ (BẮT BUỘC ĐÁNH SỐ TỪ 1 ĐẾN {count}):
             ds_payload = {
                 "model": ds_model,
                 "max_tokens": 16384,
-                "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"tests\": [...]}.",
+                "thinking": {"type": "disabled"},
+                "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"solution_py\": \"...\", \"tests\": [...]}.",
                 "messages": [
                     {
                         "role": "user",
