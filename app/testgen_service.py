@@ -257,16 +257,19 @@ SCHEMA JSON TRẢ VỀ:
 }}
 """
 
-    # 1. First priority: DeepSeek API (Unlimited tokens, no 429 rate limit)
-    deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
-    if key and str(key).strip().startswith("sk-"):
-        deepseek_key = str(key).strip()
+    # 1. Định nghĩa hàm gọi DeepSeek AI (Dự phòng ổn định, không giới hạn token)
+    def _call_deepseek():
+        deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
+        if key and str(key).strip().startswith("sk-"):
+            deepseek_key = str(key).strip()
 
-    if deepseek_key:
+        if not deepseek_key:
+            return None
+
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model}) không giới hạn...")
+        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model})...")
         try:
             ds_payload = {
                 "model": ds_model,
@@ -303,59 +306,61 @@ SCHEMA JSON TRẢ VỀ:
                         print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI!")
                         return parsed_tests
         except Exception as ds_err:
-            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}, chuyển sang dùng Groq...")
+            print(f"Lỗi khi gọi DeepSeek AI: {ds_err}")
+        return None
 
-    # 2. Secondary fallback: Groq API
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "openai/gpt-oss-20b"
-    models_to_try = [
-        "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
-        configured_model,
-        "openai/gpt-oss-120b",
-    ]
-    candidates = []
-    for m in models_to_try:
-        if m and m not in candidates:
-            candidates.append(m)
+    # 2. Định nghĩa hàm gọi Groq API (Siêu tốc LPU 1-2 giây)
+    def _call_groq():
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
+        models_to_try = [
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
+            configured_model,
+            "openai/gpt-oss-120b",
+        ]
+        candidates = []
+        for m in models_to_try:
+            if m and m not in candidates:
+                candidates.append(m)
 
-    keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
-    if not keys_to_try:
-        default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
-        keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
+        keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
+        if not keys_to_try:
+            default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+            keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
 
-    last_error = "Không có phản hồi từ các model Groq"
-    rate_limited_count = 0
+        if not keys_to_try:
+            return None
 
-    for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
-        payload = {
-            "model": model_name,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.2,
-            "max_tokens": 16384,
-        }
-        if "gpt-oss" in model_name:
-            payload["reasoning_effort"] = "low"
+        print(f"Đang sinh {count} test case siêu tốc bằng Groq AI ({candidates[0]})...")
+        for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
+            payload = {
+                "model": model_name,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_tokens": 16384,
+            }
+            if "gpt-oss" in model_name:
+                payload["reasoning_effort"] = "low"
 
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {current_key}",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            },
-        )
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {current_key}",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                },
+            )
 
-        for attempt in range(2):
             try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
+                with urllib.request.urlopen(req, timeout=90) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     choice = data["choices"][0]
                     text_response = choice.get("message", {}).get("content") or ""
@@ -405,7 +410,7 @@ SCHEMA JSON TRẢ VỀ:
                                     data=json.dumps(bf_payload).encode("utf-8"),
                                     headers={
                                         "Content-Type": "application/json",
-                                        "Authorization": f"Bearer {key}",
+                                        "Authorization": f"Bearer {current_key}",
                                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                                     },
                                 )
@@ -420,7 +425,7 @@ SCHEMA JSON TRẢ VỀ:
                             except Exception:
                                 break
 
-                        # Fallback tuyệt đối: Đảm bảo số lượng test luôn luôn đúng 100% bằng count
+                        # Đảm bảo số lượng test luôn đủ bằng count
                         if len(parsed_tests) < count and parsed_tests:
                             needed = count - len(parsed_tests)
                             for i in range(needed):
@@ -434,35 +439,43 @@ SCHEMA JSON TRẢ VỀ:
 
                         if not any(t["is_sample"] for t in parsed_tests):
                             parsed_tests[0]["is_sample"] = True
-                        return parsed_tests[:count]
 
-                    last_error = f"Model {model_name} không trả về cấu trúc test case JSON hợp lệ."
-                    break
+                        print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng Groq ({model_name})!")
+                        return parsed_tests[:count]
             except urllib.error.HTTPError as e:
                 error_body = ""
                 try:
                     error_body = e.read().decode("utf-8", errors="replace")
                 except Exception:
                     pass
-
-                if e.code == 429:
-                    rate_limited_count += 1
-                    if attempt == 0:
-                        import time
-                        time.sleep(3.0)
-                        continue
-                    last_error = f"Model {model_name} bị giới hạn tốc độ (Rate Limit 429)."
-                else:
-                    last_error = f"Model {model_name} (HTTP {e.code}): {error_body or e.reason}"
-                    break
+                print(f"Groq model {model_name} HTTP {e.code}: {error_body or e.reason}, thử model tiếp theo...")
+                continue
             except Exception as e:
-                last_error = f"Model {model_name}: {str(e)}"
-                break
+                print(f"Groq model {model_name}: {e}, thử model tiếp theo...")
+                continue
+        return None
 
-    if rate_limited_count > 0:
-        raise RuntimeError(
-            "Groq API đang tạm thời chạm giới hạn tốc độ (Rate Limit: 8.000 tokens/phút). "
-            "Do vừa thực hiện tách đề PDF hoặc vừa tạo test trước đó, vui lòng đợi khoảng 10-15 giây rồi bấm 'Bắt đầu sinh test' lại nhé!"
-        )
+    # Thứ tự thực thi: Nếu người dùng nhập key sk- (DeepSeek) thì ưu tiên DeepSeek,
+    # Ngược lại: Luôn ưu tiên Groq (siêu tốc 1-2s), nếu Groq lỗi hoặc hết lượt thì tự động chuyển sang DeepSeek
+    user_prefers_deepseek = bool(key and str(key).strip().startswith("sk-"))
+    if user_prefers_deepseek:
+        res = _call_deepseek()
+        if res:
+            return res
+        print("DeepSeek không thành công, chuyển sang dùng Groq...")
+        res = _call_groq()
+        if res:
+            return res
+    else:
+        # Ưu tiên Groq trước (tốc độ siêu nhanh)
+        res = _call_groq()
+        if res:
+            return res
+        print("Groq không khả dụng hoặc chạm giới hạn, tự động chuyển sang DeepSeek AI...")
+        res = _call_deepseek()
+        if res:
+            return res
 
-    raise RuntimeError(f"Lỗi khi sinh test bằng AI: {last_error}")
+    raise RuntimeError(
+        "Không thể sinh test case từ cả Groq AI lẫn DeepSeek AI. Vui lòng kiểm tra lại API Key hoặc thử lại sau ít giây."
+    )
