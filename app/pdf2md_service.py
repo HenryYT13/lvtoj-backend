@@ -583,6 +583,9 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         md = md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
         iter_unescape += 1
 
+    # 0b. Protect HTML <br> tags from being mangled into <$br>1$ or <br >
+    md = re.sub(r"<br\s*/?>", "___HTML_BR___", md, flags=re.I)
+
     # 1. Clean noise
     md = clean_pdf_noise(md)
 
@@ -688,21 +691,28 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"(?<=\b)(a|b|c|x|y)([ijk])(?=\s*(?:<=|>=|<|>|=|\\le|\\ge|\+|-|\*|\/|\)))", r"\1_\2", md)
     md = re.sub(r"(?<=[(,\s])(a|b|c|x|y)([ijk])(?=\s*<=|\s*<|\s*=)", r"\1_\2", md)
 
-    # 11. Expressions inside parentheses: (1 <= i < j <= n), (1 <= ai <= 10^6, 1 <= i <= n)
+    # 11. Expressions inside parentheses: (1 <= i < j <= n), (1 <= ai <= 10^6; 1 <= k <= 10^9), (|ai| <= 10^9)
     def _wrap_paren_math(m):
         inner = m.group(1).strip()
-        if any(op in inner for op in ["<=", ">=", "\\le", "\\ge", "=", "<", ">"]):
-            inner = inner.replace("<=", r"\le ").replace(">=", r"\ge ")
-            inner = re.sub(r"10\^(\d+)", r"10^{\1}", inner)
-            inner = re.sub(r"\$+", "", inner)
-            return f"(${inner}$)"
+        if any(op in inner for op in ["<=", ">=", "\\le", "\\ge", "=", "<", ">", "\\times", "×", "*", "|", "10^"]):
+            clauses = []
+            for c in inner.split(";"):
+                trimmed = c.strip()
+                if not trimmed:
+                    continue
+                s = trimmed.replace("<=", r"\le ").replace(">=", r"\ge ").replace("×", r"\times ").replace("*", r"\times ")
+                s = re.sub(r"10\^(\d+)", r"10^{\1}", s)
+                s = re.sub(r"\b([a-zA-Z])([ijk])\b", r"\1_\2", s)
+                s = re.sub(r"\$+", "", s)
+                clauses.append(f"${s.strip()}$")
+            return "(" + "; ".join(clauses) + ")"
         return m.group(0)
 
-    md = re.sub(r"\(([a-zA-Z0-9_\^\{\}\s,\\\+\-\*\/<>=]+)\)", _wrap_paren_math, md)
+    md = re.sub(r"\(([a-zA-Z0-9_\^\{\}\s,\\\+\-\*\/<>=;|\.×–-]+)\)", _wrap_paren_math, md)
 
     # 12. Inequality chains outside parentheses (ignoring html <br>):
     # e.g. 1 < n <= 10^6, 10^3 < n <= 10^6
-    term = r"(?:10\^\{\d+\}|10\^\d+|\d+|[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z]+)"
+    term = r"(?:10\^\{\d+\}|10\^\d+|\d+|[a-zA-Z]_[a-zA-Z0-9]+|(?!(?:br|span|div)\b)[a-zA-Z]+)"
     op = r"(?:<=|>=|(?<!<)<(?!br)|(?<!>)>(?!br)|\\le|\\ge)"
     chain_p = re.compile(rf"(?<!\$)\b({term}\s*{op}\s*{term}(?:\s*{op}\s*{term})*)\b(?!\$)")
     def _wrap_chain(m):
@@ -808,6 +818,9 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"\$([a-zA-Z0-9_\^\{\}]+)\$\(", r"$\1$ (", md)
     md = re.sub(r"\n{3,}", "\n\n", md)
 
+    # 25. Restore protected HTML <br> tags
+    md = md.replace("___HTML_BR___", "<br>")
+
     return md.strip()
 
 
@@ -867,10 +880,15 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 | 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
 | 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
 
-*LƯU Ý BẢNG VÍ DỤ:*
+*LƯU Ý BẢNG VÍ DỤ:
 - Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
 - Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
 - Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, hoặc `stdin` và `stdout` nếu dùng luồng chuẩn).
+- NẾU GẶP FILE PDF SCAN HOẶC OCR CÓ BẢNG BỊ NHIỄU (như 'oF saaaia', 'l1 4', 'ì " 1 0'):
+  + BẮT BUỘC bạn phải đọc kỹ phần "Giải thích" (cột Giải thích hoặc mục Giải thích test bên dưới) và logic bài toán để tái lập ĐÚNG CHÍNH XÁC các số trong bảng ví dụ.
+  + Dữ liệu input và output trong bảng ví dụ PHẢI hoàn toàn khớp 100% với lời giải thích và logic bài toán.
+  + Số lượng phần tử của mảng ở dòng 2 PHẢI bằng đúng số n ở dòng 1.
+  + TUYỆT ĐỐI KHÔNG để xảy ra mâu thuẫn giữa dữ liệu ví dụ và phần giải thích.
 
 #### Giới hạn
 [Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
@@ -1102,10 +1120,15 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 | 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
 | 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
 
-*LƯU Ý BẢNG VÍ DỤ:*
+*LƯU Ý BẢNG VÍ DỤ:
 - Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
 - Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
 - Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, hoặc `stdin` và `stdout` nếu dùng luồng chuẩn).
+- NẾU GẶP FILE PDF SCAN HOẶC OCR CÓ BẢNG BỊ NHIỄU (như 'oF saaaia', 'l1 4', 'ì " 1 0'):
+  + BẮT BUỘC bạn phải đọc kỹ phần "Giải thích" (cột Giải thích hoặc mục Giải thích test bên dưới) và logic bài toán để tái lập ĐÚNG CHÍNH XÁC các số trong bảng ví dụ.
+  + Dữ liệu input và output trong bảng ví dụ PHẢI hoàn toàn khớp 100% với lời giải thích và logic bài toán.
+  + Số lượng phần tử của mảng ở dòng 2 PHẢI bằng đúng số n ở dòng 1.
+  + TUYỆT ĐỐI KHÔNG để xảy ra mâu thuẫn giữa dữ liệu ví dụ và phần giải thích.
 
 #### Giới hạn
 [Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
