@@ -3,11 +3,24 @@
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
 import pypdf
+
+_groq_pdf_key_idx = 0
+_pdf_key_lock = threading.Lock()
+
+def _get_rotated_keys(keys: List[str]) -> List[str]:
+    global _groq_pdf_key_idx
+    if not keys:
+        return []
+    with _pdf_key_lock:
+        start_idx = _groq_pdf_key_idx % len(keys)
+        _groq_pdf_key_idx += 1
+    return keys[start_idx:] + keys[:start_idx]
 
 try:
     from .config import (
@@ -1195,20 +1208,34 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
 - Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
+    def _collect_groq_keys():
+        all_raw = f"{api_key or ''},{os.getenv('GROQ_API_KEY', '')},{os.getenv('DEEPSEEK_API_KEY', '')},{_DEFAULT_GROQ_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("gsk_") and s not in found:
+                found.append(s)
+        return found
+
+    def _collect_deepseek_keys():
+        all_raw = f"{api_key or ''},{os.getenv('DEEPSEEK_API_KEY', '')},{os.getenv('GROQ_API_KEY', '')},{_DEFAULT_DEEPSEEK_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("sk-") and s not in found:
+                found.append(s)
+        return found
+
     # 1. Định nghĩa hàm gọi DeepSeek AI (Dự phòng ổn định, không giới hạn token)
     def _call_deepseek():
-        deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
-        if api_key and str(api_key).strip().startswith("sk-"):
-            deepseek_key = str(api_key).strip()
-
-        ds_keys = [k.strip() for k in str(deepseek_key).split(",") if k.strip()]
+        ds_keys = _get_rotated_keys(_collect_deepseek_keys())
         if not ds_keys:
             return None
 
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        print(f"Đang bóc tách đề thi PDF bằng DeepSeek AI ({ds_model}) không giới hạn...")
+        print(f"Đang bóc tách đề thi PDF bằng DeepSeek AI ({ds_model}, {len(ds_keys)} keys xoay vòng)...")
 
         for cur_ds_key in ds_keys:
             try:
@@ -1244,7 +1271,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                     if text_response.strip():
                         parsed_res = _parse_pdf2md_json_response(text_response, full_text)
                         if parsed_res:
-                            print("✓ Bóc tách đề thi thành công bằng DeepSeek AI!")
+                            print(f"✓ Bóc tách đề thi thành công bằng DeepSeek AI (key ...{cur_ds_key[-6:]})!")
                             return parsed_res
             except Exception as ds_err:
                 print(f"Lỗi khi gọi DeepSeek AI với key ...{cur_ds_key[-6:]}: {ds_err}")
@@ -1266,15 +1293,12 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
             if m and m not in candidates:
                 candidates.append(m)
 
-        keys_to_try = [k.strip() for k in str(api_key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
-        if not keys_to_try:
-            default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
-            keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
-
-        if not keys_to_try:
+        groq_keys = _collect_groq_keys()
+        if not groq_keys:
             return None
 
-        print(f"Đang bóc tách đề thi PDF siêu tốc bằng Groq AI ({candidates[0]})...")
+        keys_to_try = _get_rotated_keys(groq_keys)
+        print(f"Đang bóc tách đề thi PDF siêu tốc bằng Groq AI ({len(keys_to_try)} keys xoay vòng, bắt đầu với ...{keys_to_try[0][-6:]})...")
         for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
             payload = {
                 "model": model_name,

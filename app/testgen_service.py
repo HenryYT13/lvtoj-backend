@@ -5,9 +5,22 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional
+
+_groq_key_idx = 0
+_key_lock = threading.Lock()
+
+def _get_rotated_keys(keys: List[str]) -> List[str]:
+    global _groq_key_idx
+    if not keys:
+        return []
+    with _key_lock:
+        start_idx = _groq_key_idx % len(keys)
+        _groq_key_idx += 1
+    return keys[start_idx:] + keys[:start_idx]
 
 try:
     from .config import (
@@ -257,20 +270,34 @@ SCHEMA JSON TRẢ VỀ:
 }}
 """
 
+    def _collect_groq_keys():
+        all_raw = f"{key or ''},{os.getenv('GROQ_API_KEY', '')},{os.getenv('DEEPSEEK_API_KEY', '')},{_DEFAULT_GROQ_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("gsk_") and s not in found:
+                found.append(s)
+        return found
+
+    def _collect_deepseek_keys():
+        all_raw = f"{key or ''},{os.getenv('DEEPSEEK_API_KEY', '')},{os.getenv('GROQ_API_KEY', '')},{_DEFAULT_DEEPSEEK_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("sk-") and s not in found:
+                found.append(s)
+        return found
+
     # 1. Định nghĩa hàm gọi DeepSeek AI (Dự phòng ổn định, không giới hạn token)
     def _call_deepseek():
-        deepseek_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
-        if key and str(key).strip().startswith("sk-"):
-            deepseek_key = str(key).strip()
-
-        ds_keys = [k.strip() for k in str(deepseek_key).split(",") if k.strip()]
+        ds_keys = _get_rotated_keys(_collect_deepseek_keys())
         if not ds_keys:
             return None
 
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model})...")
+        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model}, {len(ds_keys)} keys xoay vòng)...")
 
         for cur_ds_key in ds_keys:
             try:
@@ -306,7 +333,7 @@ SCHEMA JSON TRẢ VỀ:
                     if text_response.strip():
                         parsed_tests = _parse_tests_from_text(text_response)
                         if parsed_tests:
-                            print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI!")
+                            print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI (key ...{cur_ds_key[-6:]})!")
                             return parsed_tests
             except Exception as ds_err:
                 print(f"Lỗi khi gọi DeepSeek AI với key ...{cur_ds_key[-6:]}: {ds_err}")
@@ -328,15 +355,12 @@ SCHEMA JSON TRẢ VỀ:
             if m and m not in candidates:
                 candidates.append(m)
 
-        keys_to_try = [k.strip() for k in str(key or "").split(",") if k.strip() and not k.strip().startswith("sk-")]
-        if not keys_to_try:
-            default_groq = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
-            keys_to_try = [k.strip() for k in default_groq.split(",") if k.strip()]
-
-        if not keys_to_try:
+        groq_keys = _collect_groq_keys()
+        if not groq_keys:
             return None
 
-        print(f"Đang sinh {count} test case siêu tốc bằng Groq AI ({candidates[0]})...")
+        keys_to_try = _get_rotated_keys(groq_keys)
+        print(f"Đang sinh {count} test case siêu tốc bằng Groq AI ({len(keys_to_try)} keys xoay vòng, bắt đầu với ...{keys_to_try[0][-6:]})...")
         for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
             payload = {
                 "model": model_name,
