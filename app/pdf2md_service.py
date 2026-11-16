@@ -512,8 +512,12 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
 
         # Determine problem title
         title = info.get("title") or inline_title
-        # Remove trailing score notations from title if present
-        title = re.sub(r"^\((?:\d+[,\.]\d+|\d+)\s*điểm\)\s*[\.:]?\s*", "", title, flags=re.I).strip()
+        # Remove score notations from title if present
+        title = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", title, flags=re.I)
+        title = re.sub(r"\s+([.:])", r"\1", title)
+        title = re.sub(r"\s*-\s*", " - ", title)
+        title = re.sub(r"\s{2,}", " ", title)
+        title = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", title).strip()
 
         # Format markdown + LaTeX
         formatted = format_latex_math(cleaned)
@@ -535,13 +539,19 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
         elif any(k in lower_text for k in ["xâu", "kí tự", "ký tự", "chuỗi"]):
             cat = "Mảng & Chuỗi"
 
-        # Ensure top heading is clean
-        # e.g. "### Bài 1 (6,0 điểm). Tổng ước"
+        # Ensure top heading is clean and has no score notations
+        # e.g. "### Bài 1. Tổng ước" or "### Bài 1: Tổng ước"
+        clean_raw_heading = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", raw_heading, flags=re.I)
+        clean_raw_heading = re.sub(r"\s+([.:])", r"\1", clean_raw_heading)
+        clean_raw_heading = re.sub(r"\s*-\s*", " - ", clean_raw_heading)
+        clean_raw_heading = re.sub(r"\s{2,}", " ", clean_raw_heading)
+        clean_raw_heading = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", clean_raw_heading).strip()
         formatted = re.sub(
             r"^(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+[^:\n\.]*[\.:\)]\s*[^\n]+",
-            f"### {raw_heading}",
+            f"### {clean_raw_heading}",
             formatted,
             count=1,
+            flags=re.I,
         )
 
         problems.append({
@@ -563,8 +573,10 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
         return ""
 
     # 0. Unescape literal escaped newlines and tabs from JSON/LLM output
-    if "\\n" in md:
+    iter_unescape = 0
+    while "\\n" in md and iter_unescape < 5:
         md = md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+        iter_unescape += 1
 
     # 1. Clean noise
     md = clean_pdf_noise(md)
@@ -601,6 +613,19 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"`([A-Za-z0-9_-]+)`\.(INP|OUT|inp|out|ans)`?", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
     md = re.sub(r"`([A-Za-z0-9_-]+)\.(INP|OUT|inp|out|ans)`", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
     md = re.sub(r"(?<!`)\b([A-Za-z0-9_-]+)\.(INP|OUT|inp|out)\b(?!`)", lambda m: f"`{m.group(1).upper()}.{m.group(2).upper()}`", md, flags=re.I)
+
+    # 5b. Strip score notation from H3 heading line: "### Bài 1 (4 điểm): Cặp số" -> "### Bài 1: Cặp số"
+    def _strip_score_from_h3(line):
+        if not line.startswith("###"):
+            return line
+        s = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", line, flags=re.I)
+        s = re.sub(r"\s+([.:])", r"\1", s)
+        s = re.sub(r"\s*-\s*", " - ", s)
+        s = re.sub(r"\s{2,}", " ", s)
+        s = re.sub(r"^(###\s*(?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", s)
+        return s.strip()
+
+    md = "\n".join(_strip_score_from_h3(l) for l in md.splitlines())
 
     # 6. Standardize H4 headings: Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Giới hạn
     md = re.sub(r"(?m)^\s*(?:####\s*|\*\*)?(Yêu cầu|YÊU CẦU)(?:\*\*)?(?:\s*[:：]|\s*$)", r"\n\n#### Yêu cầu\n", md)
@@ -793,7 +818,11 @@ QUY TẮC 2 - CÔNG THỨC TOÁN LATEX KATEX CHUẨN XÁC:
 
 QUY TẮC 3 - CẤU TRÚC ĐỊNH DẠNG TỪNG BÀI:
 Mỗi bài gồm đầy đủ các mục theo thứ tự:
-### [Tiêu đề gốc, ví dụ: ### Bài 1 (3 điểm). Cặp số đặc biệt]
+### [Tiêu đề chuẩn, ví dụ: ### Bài 1: Cặp số đặc biệt]
+
+*QUY TẮC BẮT BUỘC VỀ TIÊU ĐỀ BÀI:*
+- TUYỆT ĐỐI KHÔNG đưa số điểm (ví dụ: '(4 điểm)', '(4,0 điểm)', '(3 điểm)', '(4đ)') vào dòng tiêu đề `### Bài X...` hay vào trường "title".
+- Tiêu đề CHỈ gồm số thứ tự bài và tên bài, ngăn cách bằng dấu hai chấm ':'. Ví dụ: `### Bài 1: Cặp số đặc biệt` hoặc `### Bài 2: Bánh kem` (TUYỆT ĐỐI KHÔNG viết `### Bài 1 (4 điểm): ...`).
 
 [Toàn bộ văn bản mô tả, câu chuyện đề bài từ bản gốc giữ nguyên 100%]
 
@@ -878,7 +907,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
       "year": 2025,
       "tags": "2025, Bắc Ninh, TS10",
       "points": 30.0,
-      "markdown": "### Bài 1 (3 điểm). Cặp số đặc biệt\\n\\n..."
+      "markdown": "### Bài 1: Cặp số đặc biệt\\n\\n..."
     }
   ]
 }
@@ -1024,10 +1053,19 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                     for p in probs:
                         # Unescape literal "\n" if present from JSON serialization
                         raw_md = str(p.get("markdown", "") or "")
-                        if "\\n" in raw_md:
+                        iter_u = 0
+                        while "\\n" in raw_md and iter_u < 5:
                             raw_md = raw_md.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+                            iter_u += 1
 
                         c = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("code", "")).strip().upper()) or "BAI"
+                        raw_title = str(p.get("title") or "").strip()
+                        clean_title = re.sub(r"\s*\(\s*(?:\d+[,\.]\d+|\d+)\s*(?:điểm|đ)\s*\)\s*", " ", raw_title, flags=re.I)
+                        clean_title = re.sub(r"\s+([.:])", r"\1", clean_title)
+                        clean_title = re.sub(r"\s*-\s*", " - ", clean_title)
+                        clean_title = re.sub(r"\s{2,}", " ", clean_title)
+                        clean_title = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", clean_title).strip()
+
                         diff = str(p.get("difficulty", "easy")).lower().strip()
                         if diff not in ["easy", "medium", "hard"]:
                             diff = "easy"
@@ -1038,6 +1076,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                         yr = actual_year
 
                         p["code"] = c
+                        p["title"] = clean_title or raw_title or c
                         p["difficulty"] = diff
                         p["category"] = cat
                         p["year"] = yr
