@@ -485,7 +485,7 @@ SCHEMA JSON TRẢ VỀ:
 
     # Thứ tự thực thi: Nếu người dùng nhập key sk- (DeepSeek) thì ưu tiên DeepSeek,
     # Ngược lại: Luôn ưu tiên Groq (siêu tốc 1-2s), nếu Groq lỗi hoặc hết lượt thì tự động chuyển sang DeepSeek
-    user_prefers_deepseek = bool(key and str(key).strip().startswith("sk-"))
+    user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
     if user_prefers_deepseek:
         res = _call_deepseek()
         if res:
