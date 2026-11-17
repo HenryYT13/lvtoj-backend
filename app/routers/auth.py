@@ -17,14 +17,7 @@ def register(body: UserCreate, db: Session = Depends(get_db)):
     if db.scalar(select(User).where(User.username == body.username)):
         raise HTTPException(400, "Tên đăng nhập đã được sử dụng")
 
-    # Groq AI moderation for username
-    is_clean, reason = moderate_content(body.username, content_type="tên đăng nhập")
-    if not is_clean:
-        raise HTTPException(
-            400,
-            f"Tên đăng nhập không phù hợp với chuẩn mực môi trường học đường: {reason}. Vui lòng chọn tên khác.",
-        )
-
+    # Không tự block username khi đăng ký; admin duyệt thủ công trong trang quản trị
     user = User(username=body.username, password_hash=hash_password(body.password), role="student", is_banned=False)
     db.add(user)
     db.commit()

@@ -46,6 +46,17 @@ except ImportError:
         _DEFAULT_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
         _DEFAULT_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 
+try:
+    from .pdf2md_service import strip_student_pii, validate_no_remaining_pii
+except ImportError:
+    try:
+        from app.pdf2md_service import strip_student_pii, validate_no_remaining_pii
+    except ImportError:
+        def strip_student_pii(text: str) -> str:
+            return text
+        def validate_no_remaining_pii(text: str) -> None:
+            return None
+
 
 def _run_python_oracle(solution_py: str, tests: List[Dict]) -> List[Dict]:
     """Execute the generated Python solution on all test inputs to verify and correct expected_output.
@@ -194,6 +205,10 @@ def generate_tests_with_groq(
 
     if not statement_md or not statement_md.strip():
         raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
+
+    # Defense-in-depth: Scrub candidate PII from problem statement before calling external AI
+    statement_md = strip_student_pii(statement_md)
+    validate_no_remaining_pii(statement_md)
 
     count = max(1, min(count, 50))
 

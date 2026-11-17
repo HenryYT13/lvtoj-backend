@@ -92,6 +92,58 @@ def clean_pdf_noise(text: str) -> str:
     return "\n".join(cleaned)
 
 
+def strip_student_pii(text: str) -> str:
+    """Scrub student/candidate personal identifiable information before any LLM processing."""
+    # Strip candidate/author lines e.g. "Họ và tên thí sinh: ...", "Học sinh thực hiện bài làm: ...", "Người ra đề: ..."
+    text = re.sub(
+        r"(?im)^\s*(?:Họ\s*(?:và|và\s*tên|,\s*tên)?\s*thí\s*sinh|Họ\s*và\s*tên|Họ\s*tên|Tên\s*học\s*sinh|Thí\s*sinh|Học\s*sinh\s*thực\s*hiện\s*bài\s*làm|Người\s*ra\s*đề|Giáo\s*viên\s*ra\s*đề)\s*[:：].*$",
+        "",
+        text,
+    )
+    # Strip SBD / số báo danh
+    text = re.sub(r"(?im)^\s*(?:Số\s*báo\s*danh|SBD)\s*[:：].*$", "", text)
+    # Strip room / council / school / class info
+    text = re.sub(r"(?im)^\s*(?:Phòng\s*thi|Hội\s*đồng\s*coi\s*thi|Hội\s*đồng\s*thi|Giám\s*thị\s*\d?|Chữ\s*ký\s*của\s*giám\s*thị)\s*[:：].*$", "", text)
+
+    # Strip table rows when a table header contains PII columns (Họ tên / Họ và tên / SBD / Số báo danh)
+    lines = text.splitlines()
+    filtered_lines = []
+    in_pii_table = False
+    for line in lines:
+        if "|" in line:
+            cols = [c.strip().lower() for c in line.split("|")]
+            is_pii_header = any(
+                re.search(r"^(?:họ\s*(?:và\s*)?tên|sbd|số\s*báo\s*danh|thí\s*sinh)$", c)
+                for c in cols
+            )
+            if is_pii_header:
+                in_pii_table = True
+                continue
+            if in_pii_table:
+                continue
+        else:
+            in_pii_table = False
+        filtered_lines.append(line)
+    text = "\n".join(filtered_lines)
+    if text and not text.endswith("\n"):
+        text += "\n"
+
+    # Redact raw email addresses or phone numbers if any
+    text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL_REDACTED]", text)
+    text = re.sub(r"\b0(?:\d[\s.\-]?){8,9}\d\b", "[PHONE_REDACTED]", text)
+    return text
+
+
+def validate_no_remaining_pii(text: str) -> None:
+    """Block external AI calls if email, phone number, or SBD-like pattern remains after stripping."""
+    if re.search(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", text):
+        raise ValueError("Phát hiện địa chỉ email còn sót trong văn bản. Vui lòng xóa thông tin cá nhân khỏi file trước khi gửi AI.")
+    if re.search(r"\b0(?:\d[\s.\-]?){8,9}\d\b", text):
+        raise ValueError("Phát hiện số điện thoại còn sót trong văn bản. Vui lòng xóa thông tin cá nhân khỏi file trước khi gửi AI.")
+    if re.search(r"(?i)\b(?:SBD|Số\s*báo\s*danh)\s*[:：]?\s*[A-Z0-9_-]{3,}\b|\bHSG\d{2,}\b", text):
+        raise ValueError("Phát hiện chuỗi giống SBD còn sót trong văn bản. Vui lòng xóa thông tin cá nhân khỏi file trước khi gửi AI.")
+
+
 def normalize_pdf_text(text: str) -> str:
     """Clean PDF noise and unglue math variables concatenated to words during glyph extraction."""
     text = clean_pdf_noise(text)
@@ -873,7 +925,7 @@ def extract_text_from_docx(docx_path: str) -> str:
                     row_cells = []
                     for cell in row.cells:
                         cell_txt = ' <br> '.join(line.strip() for line in cell.text.splitlines() if line.strip())
-                        cell_txt = cell_txt.replace('|', '\|')
+                        cell_txt = cell_txt.replace('|', r'\|')
                         row_cells.append(cell_txt)
                     md_rows.append('| ' + ' | '.join(row_cells) + ' |')
                     if r_idx == 0:
@@ -1015,16 +1067,19 @@ def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
         full_text = extract_text_from_docx(pdf_path)
         if not full_text.strip():
             raise ValueError("Không trích xuất được văn bản từ file Word (.docx). File có thể bị trống hoặc lỗi.")
+        full_text = strip_student_pii(full_text)
     else:
         reader = pypdf.PdfReader(pdf_path)
         full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
         if not full_text.strip():
             raise ValueError("Không trích xuất được văn bản từ PDF; Groq/DeepSeek không nhận PDF scan chưa OCR")
 
-        # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
-        full_text = normalize_pdf_text(full_text)
+        # Clean headers, footers, student PII, and unglue glyph extraction artifacts
+        full_text = strip_student_pii(normalize_pdf_text(full_text))
 
-    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ tài liệu (PDF hoặc Word .docx) sang Markdown chuẩn KaTeX LaTeX.
+    validate_no_remaining_pii(full_text)
+
+    prompt = r"""Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ tài liệu (PDF hoặc Word .docx) sang Markdown chuẩn KaTeX LaTeX.
 Nhiệm vụ của bạn:
 1. Đọc toàn bộ nội dung tài liệu đề thi.
 2. Tách từng bài thi (Bài 1, Bài 2, Bài 3, Bài 4... hoặc Câu 1, Câu 2...).

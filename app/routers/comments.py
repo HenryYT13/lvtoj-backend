@@ -49,7 +49,7 @@ def create_problem_comment(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Post a comment on a problem. Moderated by Groq AI; violating content results in immediate ban."""
+    """Post a comment on a problem. Moderated by local server filter; violating content returns HTTP 400 without auto-banning."""
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đã bị khóa (banned).")
 
@@ -57,7 +57,7 @@ def create_problem_comment(
     if not prob:
         raise HTTPException(404, "Không tìm thấy bài tập")
 
-    # Local on-premise content filter (No auto-ban, safe educational environment)
+    # Local server-side content filter (No auto-ban, safe educational environment)
     is_clean, reason = moderate_content(body.content, content_type="bình luận")
     if not is_clean:
         raise HTTPException(
