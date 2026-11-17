@@ -679,23 +679,31 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     # Remove duplicate "Ví dụ:" right below "#### Ví dụ"
     md = re.sub(r"(####\s*Ví dụ\s*\n+)(?:(?:Ví dụ|VÍ DỤ)\s*[:：]?\s*\n+)+", r"\1", md, flags=re.I)
 
+    if "#### Dữ liệu vào" not in md:
+        md = re.sub(r"(?m)^(Đọc từ file\s+[`A-Za-z0-9_.-]+)", r"\n#### Dữ liệu vào\n\1", md)
+
     # 7. Split bullet points that got merged onto one line: e.g. "Dòng 1: ... • Dòng 2: ..."
     md = re.sub(r"([.;])\s*[•*+-]\s*(Dòng\s+\d+|Test\s+\d+|Subtask\s+\d+|Thẻ\s+\d+)", r"\1\n- \2", md)
     md = re.sub(r"(?<=\))\s*[•*+-]\s*(Dòng\s+\d+|Test\s+\d+|Subtask\s+\d+|Thẻ\s+\d+)", r"\n- \1", md)
     md = re.sub(r"(?m)^\s*[•*+]\s+", "- ", md)
 
-    # 8. Common spaced subscripts: a1, a2, ..., an -> $a_1, a_2, \dots, a_n$
+    # 8. Common spaced subscripts: a1, a2, ..., an -> $a_1, a_2, \dots, a_n$ or a1, ..., an -> $a_1, \dots, a_n$
     sequence_pattern = re.compile(
-        r"(?i)(?P<lead>[\s\(]*)\$?\s*([a-zA-Z])_?\s*1\s*\$?\s*,\s*\$?\s*(?:\2)_?\s*2\s*\$?\s*,\s*(?:\\dots|…|(?:\.\s*){3,})\s*,\s*\$?\s*(?:\2)_?\s*([nmkNMKL-Z])\s*\$?(?P<trail>[\s\)\.\,]*)"
+        r"(?i)(?P<lead>[\s\(]*)\$?\s*([a-zA-Z])_?\s*1\s*\$?\s*(?:,\s*\$?\s*(?:\2)_?\s*2\s*\$?)?\s*,\s*(?:\\dots|…|(?:\.\s*){3,})\s*,\s*\$?\s*(?:\2)_?\s*([nmkNMKL-Z])\s*\$?(?P<trail>[\s\)\.\,]*)"
     )
     def _replace_seq(m):
         lead = m.group("lead")
         var = m.group(2).lower()
         idx = m.group(3).lower()
         trail = m.group("trail")
+        has_two = bool(re.search(r"_?\s*2", m.group(0)))
+        if has_two:
+            body = f"{var}_1, {var}_2, \\dots, {var}_{idx}"
+        else:
+            body = f"{var}_1, \\dots, {var}_{idx}"
         if trail.startswith("("):
             trail = " " + trail
-        return f"{lead}${var}_1, {var}_2, \\dots, {var}_{idx}${trail}"
+        return f"{lead}${body}${trail}"
     md = sequence_pattern.sub(_replace_seq, md)
 
     # 9. Variable arithmetic: ai + aj -> $a_i + a_j$, a_i + a_j -> $a_i + a_j$
