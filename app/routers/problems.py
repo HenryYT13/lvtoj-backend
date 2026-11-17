@@ -414,11 +414,13 @@ async def extract_pdf_markdown(
     api_key: Optional[str] = Form(None),
     _: User = Depends(require_admin),
 ):
-    """Extract and split a contest PDF into individual Markdown problems."""
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(400, "Vui lòng chọn tệp tin định dạng PDF")
+    """Extract and split a contest PDF or DOCX (Word) into individual Markdown problems."""
+    filename_lower = (file.filename or "").lower()
+    if not (filename_lower.endswith(".pdf") or filename_lower.endswith(".docx")):
+        raise HTTPException(400, "Vui lòng chọn tệp tin định dạng PDF hoặc Word (.docx)")
 
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+    suffix = ".docx" if filename_lower.endswith(".docx") else ".pdf"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
@@ -441,7 +443,7 @@ async def extract_pdf_markdown(
             "problems": results,
         }
     except Exception as e:
-        raise HTTPException(500, f"Lỗi khi trích xuất PDF: {str(e)}")
+        raise HTTPException(500, f"Lỗi khi trích xuất tài liệu đề thi: {str(e)}")
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

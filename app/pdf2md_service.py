@@ -839,138 +839,58 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     return md.strip()
 
 
-def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
-    """Call Groq's OpenAI-compatible API to parse extracted contest PDF text."""
-    reader = pypdf.PdfReader(pdf_path)
-    full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    if not full_text.strip():
-        raise ValueError("Không trích xuất được văn bản từ PDF; Groq không nhận PDF scan chưa OCR")
+def extract_text_from_docx(docx_path: str) -> str:
+    """Extract clean text and markdown tables from a DOCX file preserving document order."""
+    text_parts = []
+    try:
+        import docx
+        from docx.oxml.text.paragraph import CT_P
+        from docx.oxml.table import CT_Tbl
+        from docx.text.paragraph import Paragraph
+        from docx.table import Table
 
-    # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
-    full_text = normalize_pdf_text(full_text)
+        doc = docx.Document(docx_path)
+        for child in doc.element.body:
+            if isinstance(child, CT_P):
+                p = Paragraph(child, doc)
+                txt = p.text.strip()
+                if txt:
+                    text_parts.append(txt)
+            elif isinstance(child, CT_Tbl):
+                tbl = Table(child, doc)
+                if not tbl.rows:
+                    continue
+                md_rows = []
+                for r_idx, row in enumerate(tbl.rows):
+                    row_cells = []
+                    for cell in row.cells:
+                        cell_txt = ' <br> '.join(line.strip() for line in cell.text.splitlines() if line.strip())
+                        cell_txt = cell_txt.replace('|', '\|')
+                        row_cells.append(cell_txt)
+                    md_rows.append('| ' + ' | '.join(row_cells) + ' |')
+                    if r_idx == 0:
+                        md_rows.append('| ' + ' | '.join(['---'] * len(row_cells)) + ' |')
+                if md_rows:
+                    text_parts.append("\n" + "\n".join(md_rows) + "\n")
+    except Exception as e:
+        print(f'python-docx extraction failed: {e}, using zipfile fallback...')
+        import zipfile
+        import xml.etree.ElementTree as ET
 
-    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
-Nhiệm vụ của bạn:
-1. Đọc toàn bộ nội dung PDF đề thi.
-2. Tách từng bài thi (Bài 1, Bài 2, Bài 3, Bài 4... hoặc Câu 1, Câu 2...).
-3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh tuân thủ tuyệt đối các quy tắc sau:
+        try:
+            with zipfile.ZipFile(docx_path) as z:
+                xml_content = z.read('word/document.xml')
+            tree = ET.fromstring(xml_content)
+            ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+            for p in tree.findall('.//w:p', ns):
+                p_text = ''.join(node.text for node in p.findall('.//w:t', ns) if node.text)
+                if p_text.strip():
+                    text_parts.append(p_text.strip())
+        except Exception as fallback_err:
+            print(f'zipfile fallback failed: {fallback_err}')
 
-QUY TẮC 1 - GIỮ NGUYÊN 100% VĂN BẢN GỐC, TUYỆT ĐỐI KHÔNG TÓM TẮT:
-- Giữ nguyên 100% từng câu chữ, toàn bộ mô tả, câu chuyện mở đầu của đề bài (ví dụ: 'Tài là học sinh giỏi toán và ham học hỏi...'). TUYỆT ĐỐI KHÔNG ĐƯỢC tóm tắt hay tự ý viết lại lời dẫn.
-- BẮT BUỘC đặt toàn bộ phần dẫn truyện / bối cảnh này ngay dưới tiêu đề `### [Tiêu đề gốc]`, TRƯỚC tiêu đề `#### Yêu cầu`. TUYỆT ĐỐI KHÔNG ĐƯỢC BỎ QUA câu chuyện dẫn nhập hoặc nhập nó vào Yêu cầu.
-- Giữ nguyên toàn bộ các mục: Lời dẫn, Yêu cầu, Dữ liệu vào, Kết quả, Ví dụ, Ràng buộc / Giới hạn / Subtask.
+    return "\n\n".join(text_parts).strip()
 
-QUY TẮC 2 - CÔNG THỨC TOÁN LATEX KATEX CHUẨN XÁC:
-- MỌI biến số, công thức, số mũ, dãy số, bất đẳng thức PHẢI được bọc trong LaTeX math `$ ... $`:
-  + Biến đơn và biểu thức: `$n$`, `$m$`, `$k$`, `$i$`, `$j$`, `$a_i$`, `$a_j$`, `$a_i + a_j$`, `$1 \le i < j \le n$`, `$1 \le a_i \le 10^6$`.
-  + Dãy số: `$a_1, a_2, \dots, a_n$` (TUYỆT ĐỐI KHÔNG viết dạng chữ thường như a1, a_2, ..., an).
-  + Lũy thừa: `$10^3$`, `$10^6$`, `$10^9$`, `$10^{12}$`, `$10^{18}$`.
-  + Phép toán: `$1 < n \le 10^6$`, `$k \times k$`, `$m \times n$`.
-- TUYỆT ĐỐI KHÔNG chuyển đổi tên người hoặc từ ngữ tiếng Việt như "An", "Em", "In", "Nam", "Lan" thành công thức toán như `$A_n$` hay `$E_m$`.
-
-QUY TẮC 3 - CẤU TRÚC ĐỊNH DẠNG TỪNG BÀI:
-Mỗi bài gồm đầy đủ các mục theo thứ tự:
-### [Tiêu đề chuẩn, ví dụ: ### Bài 1: Cặp số đặc biệt]
-
-*QUY TẮC BẮT BUỘC VỀ TIÊU ĐỀ BÀI:*
-- TUYỆT ĐỐI KHÔNG đưa số điểm (ví dụ: '(4 điểm)', '(4,0 điểm)', '(3 điểm)', '(4đ)') vào dòng tiêu đề `### Bài X...` hay vào trường "title".
-- Tiêu đề CHỈ gồm số thứ tự bài và tên bài, ngăn cách bằng dấu hai chấm ':'. Ví dụ: `### Bài 1: Cặp số đặc biệt` hoặc `### Bài 2: Bánh kem` (TUYỆT ĐỐI KHÔNG viết `### Bài 1 (4 điểm): ...`).
-
-[Toàn bộ văn bản mô tả, câu chuyện đề bài từ bản gốc giữ nguyên 100%]
-
-#### Yêu cầu
-[Yêu cầu chi tiết của bài toán]
-
-#### Dữ liệu vào
-[Mô tả chi tiết cấu trúc dữ liệu vào của bài theo đúng đề gốc. Nếu đề bài yêu cầu đọc từ file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.INP` cho bài CAPSO, `TRANH.INP` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu đọc từ luồng chuẩn thì ghi: Đọc từ bàn phím chuẩn (stdin)]
-
-#### Kết quả
-[Mô tả chi tiết cấu trúc kết quả ra của bài theo đúng đề gốc. Nếu đề bài yêu cầu ghi ra file, ghi rõ tên file bọc trong backtick (ví dụ: `CAPSO.OUT` cho bài CAPSO, `TRANH.OUT` cho bài TRANH... dùng đúng mã file thực tế của từng bài); nếu ghi ra luồng chuẩn thì ghi: Ghi ra màn hình chuẩn (stdout)]
-
-#### Ví dụ
-BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
-(Cột tiêu đề bắt buộc dùng đúng tên file thực tế của từng bài tương ứng, ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, `TRANH.INP` và `TRANH.OUT` cho bài TRANH; nếu bài dùng stdin/stdout thì ghi `stdin` và `stdout`)
-| `CAPSO.INP` | `CAPSO.OUT` | Giải thích |
-| :- | :- | :- |
-| 7<br>3 6 8 5 3 5 7 | 6 | 6 cặp số tìm được có chỉ số là: (1, 2),(1, 5)... |
-| 5<br>5 6 8 4 3 | 3 | 3 cặp số tìm được có chỉ số là: (1, 4)... |
-
-*LƯU Ý BẢNG VÍ DỤ:
-- Nếu test case gồm nhiều dòng, BẮT BUỘC DÙNG THẺ `<br>` ĐỂ XUỐNG DÒNG trong ô bảng (ví dụ: `7<br>3 6 8 5 3 5 7`). TUYỆT ĐỐI KHÔNG ghi ký tự `\\n` hay `\n` trong bảng.
-- Dưới tiêu đề `#### Ví dụ` chỉ có bảng Markdown, KHÔNG ghi thêm dòng chữ "Ví dụ:".
-- Tiêu đề cột input và output PHẢI dùng mã file thực tế của bài đó (ví dụ `CAPSO.INP` và `CAPSO.OUT` cho bài CAPSO, hoặc `stdin` và `stdout` nếu dùng luồng chuẩn).
-- NẾU GẶP FILE PDF SCAN HOẶC OCR CÓ BẢNG BỊ NHIỄU (như 'oF saaaia', 'l1 4', 'ì " 1 0'):
-  + BẮT BUỘC bạn phải đọc kỹ phần "Giải thích" (cột Giải thích hoặc mục Giải thích test bên dưới) và logic bài toán để tái lập ĐÚNG CHÍNH XÁC các số trong bảng ví dụ.
-  + Dữ liệu input và output trong bảng ví dụ PHẢI hoàn toàn khớp 100% với lời giải thích và logic bài toán.
-  + Số lượng phần tử của mảng ở dòng 2 PHẢI bằng đúng số n ở dòng 1.
-  + TUYỆT ĐỐI KHÔNG để xảy ra mâu thuẫn giữa dữ liệu ví dụ và phần giải thích.
-
-#### Giới hạn
-[Toàn bộ phần Ràng buộc / Giới hạn / Subtask, ví dụ:]
-- **60% số điểm:** Tương ứng số test có $1 < n \le 10^3$.
-- **40% số điểm:** Tương ứng số test khác có $10^3 < n \le 10^6$.
-
-*LƯU Ý ĐẶC BIỆT VỀ RÀNG BUỘC:* Phần Ràng buộc / Subtask của bài có thể nằm ở trang sau trong PDF, BẮT BUỘC PHẢI lấy đầy đủ đưa vào mục `#### Giới hạn` của bài đó, KHÔNG ĐƯỢC BỎ SÓT!
-
-QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM THI):
-1. Thông tin kỳ thi (exam_info):
-   - Đọc kỹ phần tiêu đề / mở đầu của đề thi trong PDF để trích xuất:
-     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025", "HSG12 Bắc Ninh 2025", "Chọn ĐTQG Đà Nẵng 2025").
-     + "category": Đợt thi chuẩn, BẮT BUỘC chọn 1 trong các giá trị:
-       "Tuyển sinh 10 Chuyên" (nếu là thi tuyển sinh vào lớp 10 chuyên Tin, TS10)
-       "HSG THPT" (nếu là thi HSG cấp tỉnh/thành phố lớp 10, 11, 12 THPT)
-       "HSG THCS" (nếu là thi HSG cấp huyện/tỉnh lớp 8, 9 THCS)
-       "Chọn Đội tuyển" (nếu là chọn đội tuyển dự thi quốc gia, vòng 2)
-       "Đề luyện Đội tuyển" (nếu là đề luyện tập, đề tập huấn đội tuyển)
-       "HSG Quốc gia" (nếu là thi HSGQG)
-       "Duyên hải Bắc Bộ" (nếu là Duyên hải & ĐBB)
-       "Trại hè Hùng Vương" (nếu là Trại hè Hùng Vương)
-       "Olympic 30/4" (nếu là Olympic 30/4)
-       "Tin học trẻ" (nếu là Tin học trẻ)
-       "Khác"
-     + "year": Năm thi (số nguyên, ví dụ: 2025, 2024, 2023...).
-       QUY TẮC BẮT BUỘC VỀ NĂM THI:
-       - Nếu đề ghi "Năm học 2024 - 2025" (hoặc 2024-2025) -> BẮT BUỘC lấy năm kết thúc là 2025.
-       - Nếu đề ghi "Năm học 2023 - 2024" (hoặc 2023-2024) -> BẮT BUỘC lấy năm kết thúc là 2024.
-       - Nếu đề ghi "Năm học 2025 - 2026" (hoặc 2025-2026) -> lấy 2026.
-       - TUYỆT ĐỐI KHÔNG tự suy diễn năm 2026 khi văn bản đề thi ghi năm học 2024-2025. Chỉ lấy năm có trong đề.
-     + "organizer": Tỉnh / Nơi tổ chức (ví dụ: "Bắc Ninh", "Quảng Ninh", "Hải Phòng", "Hà Nội", "Toàn quốc"...).
-     + "scope": Phạm vi thí sinh (ví dụ: "Bắc Ninh", "Toàn quốc"...).
-
-2. Với từng bài tập (problems):
-   - "code": Mã bài viết hoa không dấu (ví dụ: "CAPSO", "TRANH", "THUONG").
-   - "io_filename": Tên file không có đuôi .INP/.OUT, BẮT BUỘC VIẾT HOA TOÀN BỘ (ví dụ: "CAPSO", "TRANH", "THUONG").
-   - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
-   - "year": Năm thi của đề (ví dụ: 2025).
-   - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
-   - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2025, Bắc Ninh, HSG").
-
-QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
-Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
-{
-  "exam_info": {
-    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025",
-    "category": "Tuyển sinh 10 Chuyên",
-    "year": 2025,
-    "organizer": "Bắc Ninh",
-    "scope": "Bắc Ninh"
-  },
-  "problems": [
-    {
-      "code": "CAPSO",
-      "title": "Cặp số đặc biệt",
-      "io_filename": "CAPSO",
-      "difficulty": "easy",
-      "category": "Tuyển sinh 10 Chuyên",
-      "year": 2025,
-      "tags": "2025, Bắc Ninh, TS10",
-      "points": 30.0,
-      "markdown": "### Bài 1: Cặp số đặc biệt\\n\\n..."
-    }
-  ]
-}
-- Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
-"""
 
 def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[Dict]:
     """Parse JSON response from LLM (DeepSeek or Groq) and post-process problems."""
@@ -1081,18 +1001,24 @@ def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[
 
 
 def extract_pdf_with_groq(pdf_path: str, api_key: str) -> List[Dict]:
-    """Call DeepSeek (unlimited) or Groq to parse extracted contest PDF text."""
-    reader = pypdf.PdfReader(pdf_path)
-    full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    if not full_text.strip():
-        raise ValueError("Không trích xuất được văn bản từ PDF; Groq/DeepSeek không nhận PDF scan chưa OCR")
+    """Call DeepSeek (unlimited) or Groq to parse extracted contest PDF or DOCX text."""
+    is_docx = pdf_path.lower().endswith(".docx")
+    if is_docx:
+        full_text = extract_text_from_docx(pdf_path)
+        if not full_text.strip():
+            raise ValueError("Không trích xuất được văn bản từ file Word (.docx). File có thể bị trống hoặc lỗi.")
+    else:
+        reader = pypdf.PdfReader(pdf_path)
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        if not full_text.strip():
+            raise ValueError("Không trích xuất được văn bản từ PDF; Groq/DeepSeek không nhận PDF scan chưa OCR")
 
-    # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
-    full_text = normalize_pdf_text(full_text)
+        # Clean headers, footers and page numbers, and unglue glyph extraction artifacts
+        full_text = normalize_pdf_text(full_text)
 
-    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ PDF sang Markdown chuẩn KaTeX LaTeX.
+    prompt = """Bạn là một chuyên gia chuyển đổi đề thi Tin học học sinh giỏi / Competitive Programming từ tài liệu (PDF hoặc Word .docx) sang Markdown chuẩn KaTeX LaTeX.
 Nhiệm vụ của bạn:
-1. Đọc toàn bộ nội dung PDF đề thi.
+1. Đọc toàn bộ nội dung tài liệu đề thi.
 2. Tách từng bài thi (Bài 1, Bài 2, Bài 3, Bài 4... hoặc Câu 1, Câu 2...).
 3. Với mỗi bài, tạo nội dung Markdown hoàn chỉnh tuân thủ tuyệt đối các quy tắc sau:
 
@@ -1401,7 +1327,11 @@ def convert_pdf_to_markdown_files(
     if not key:
         raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
 
-    print("Đang phân tích PDF bằng AI...")
+    is_docx = pdf_path.lower().endswith(".docx")
+    if is_docx:
+        print("Đang phân tích file Word (.docx) bằng AI...")
+    else:
+        print("Đang phân tích PDF bằng AI...")
     extraction_res = extract_pdf_with_groq(pdf_path, key)
     if isinstance(extraction_res, dict):
         exam_info = extraction_res.get("exam_info", {})
