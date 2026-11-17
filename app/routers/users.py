@@ -69,21 +69,18 @@ def unban_user(uid: int, db: Session = Depends(get_db), _: User = Depends(requir
 
 @router.post("/scan-violations")
 def scan_users_violations(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
-    """Run Groq AI moderation across all existing users to detect and auto-ban inappropriate usernames."""
+    """Review usernames to report suspicious accounts for manual Admin review (No auto-ban)."""
     users = db.scalars(select(User).where(User.id != admin.id)).all()
     results = []
     for u in users:
         is_clean, reason = moderate_content(u.username, content_type="tên đăng nhập")
         if not is_clean:
-            u.is_banned = True
-            u.role = "banned"
-            results.append({"id": u.id, "username": u.username, "banned": True, "reason": reason})
+            results.append({"id": u.id, "username": u.username, "flagged": True, "reason": reason})
         else:
-            results.append({"id": u.id, "username": u.username, "banned": False, "reason": "Hợp lệ"})
-    db.commit()
+            results.append({"id": u.id, "username": u.username, "flagged": False, "reason": "Hợp lệ"})
     return {
         "scanned_count": len(users),
-        "banned_count": sum(1 for r in results if r["banned"]),
+        "flagged_count": sum(1 for r in results if r["flagged"]),
         "results": results,
     }
 

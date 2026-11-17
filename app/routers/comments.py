@@ -57,17 +57,12 @@ def create_problem_comment(
     if not prob:
         raise HTTPException(404, "Không tìm thấy bài tập")
 
-    # Groq AI moderation (consumes minimal tokens, < 30 tokens)
+    # Local on-premise content filter (No auto-ban, safe educational environment)
     is_clean, reason = moderate_content(body.content, content_type="bình luận")
     if not is_clean:
-        # Auto-ban the user immediately as requested
-        user.is_banned = True
-        user.role = "banned"
-        db.commit()
         raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            f"Bình luận bị từ chối do vi phạm quy chuẩn học đường: {reason}. "
-            "Tài khoản của bạn đã bị khóa (banned) do phát tán nội dung không phù hợp.",
+            status_code=400,
+            detail=f"Bình luận chưa thể đăng do chứa từ ngữ chưa phù hợp: {reason}. Vui lòng chỉnh sửa lại câu từ.",
         )
 
     comment = Comment(
