@@ -131,7 +131,7 @@ def check_username_with_groq_ai(username: str) -> Tuple[bool, str]:
             headers={
                 "Authorization": f"Bearer {raw_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "User-Agent": "curl/8.7.1",
             },
         )
         try:
