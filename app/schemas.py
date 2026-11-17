@@ -301,6 +301,8 @@ class SubmissionOut(ORM):
     contest_id: Optional[int] = None
     language: str
     verdict: str
+    verdict_source: str = "client"
+    note: str = "Kết quả do trình duyệt tự báo, chưa được kiểm chứng trên máy chủ."
     execution_time_ms: int
     passed_tests: int
     total_tests: int

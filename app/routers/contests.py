@@ -1,10 +1,11 @@
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from .. import config
 from ..auth import get_current_user, get_optional_user, hash_password, require_admin, verify_password
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, User
@@ -185,8 +186,17 @@ def unlock_contest(
     return {"status": "ok", "message": "Đã tham gia kỳ thi thành công"}
 
 
-@router.get("/{cid}/standings", response_model=List[ContestStandingsRow])
+@router.get("/{cid}/standings", response_model=Union[List[ContestStandingsRow], dict])
 def contest_standings(cid: int, db: Session = Depends(get_db)):
+    if not config.RANKING_ENABLED:
+        return {
+            "enabled": False,
+            "message": "Bảng xếp hạng tạm tắt vì kết quả chưa được chấm trên máy chủ.",
+        }
+    return _compute_contest_standings(cid, db)
+
+
+def _compute_contest_standings(cid: int, db: Session) -> List[ContestStandingsRow]:
     c = _get_contest(db, cid)
     problems = c.problems
     prob_map = {cp.problem_id: (cp.problem.code, cp.points) for cp in problems}

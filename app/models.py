@@ -112,6 +112,7 @@ class Submission(Base):
     language: Mapped[str] = mapped_column(String(16))  # 'cpp17' | 'python3'
     source_code: Mapped[str] = mapped_column(Text)
     verdict: Mapped[str] = mapped_column(String(8))  # AC WA TLE RTE CE
+    verdict_source: Mapped[str] = mapped_column(String(16), default="client")
     execution_time_ms: Mapped[int] = mapped_column(Integer, default=0)
     passed_tests: Mapped[int] = mapped_column(Integer, default=0)
     total_tests: Mapped[int] = mapped_column(Integer, default=0)

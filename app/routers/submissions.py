@@ -12,6 +12,9 @@ from ..schemas import SubmissionCreate, SubmissionDetail, SubmissionOut
 router = APIRouter(prefix="/api/submissions", tags=["submissions"])
 
 
+SELF_REPORTED_NOTE = "Kết quả do trình duyệt tự báo, chưa được kiểm chứng trên máy chủ."
+
+
 def _out(s: Submission, detail: bool = False):
     data = dict(
         id=s.id,
@@ -23,6 +26,8 @@ def _out(s: Submission, detail: bool = False):
         contest_id=s.contest_id,
         language=s.language,
         verdict=s.verdict,
+        verdict_source=getattr(s, "verdict_source", None) or "client",
+        note=SELF_REPORTED_NOTE,
         execution_time_ms=s.execution_time_ms,
         passed_tests=s.passed_tests,
         total_tests=s.total_tests,
@@ -45,7 +50,9 @@ def create_submission(
     if body.passed_tests > body.total_tests:
         raise HTTPException(400, "passed_tests > total_tests")
 
-    s = Submission(user_id=user.id, **body.model_dump())
+    payload = body.model_dump()
+    payload.pop("verdict_source", None)
+    s = Submission(user_id=user.id, verdict_source="client", **payload)
     db.add(s)
     db.commit()
     s.user, s.problem = user, p

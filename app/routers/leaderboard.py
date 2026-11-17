@@ -1,9 +1,10 @@
-from typing import List
+from typing import List, Union
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .. import config
 from ..database import get_db
 from ..models import Submission, User
 from ..schemas import LeaderboardRow
@@ -11,8 +12,7 @@ from ..schemas import LeaderboardRow
 router = APIRouter(prefix="/api/leaderboard", tags=["leaderboard"])
 
 
-@router.get("", response_model=List[LeaderboardRow])
-def leaderboard(db: Session = Depends(get_db)):
+def _compute_leaderboard(db: Session) -> List[LeaderboardRow]:
     # Best partial score per (user, problem): 100 * passed / total
     ratio = func.max(Submission.passed_tests * 100.0 / func.nullif(Submission.total_tests, 0))
     best = (select(Submission.user_id, Submission.problem_id,
@@ -37,3 +37,13 @@ def leaderboard(db: Session = Depends(get_db)):
         out.append(LeaderboardRow(rank=rank, user_id=uid, username=name, solved=int(solved),
                                   score=round(float(score), 2), submissions=int(cnt)))
     return out
+
+
+@router.get("", response_model=Union[List[LeaderboardRow], dict])
+def leaderboard(db: Session = Depends(get_db)):
+    if not config.RANKING_ENABLED:
+        return {
+            "enabled": False,
+            "message": "Bảng xếp hạng tạm tắt vì kết quả chưa được chấm trên máy chủ.",
+        }
+    return _compute_leaderboard(db)
