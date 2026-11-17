@@ -105,9 +105,9 @@ def check_username_with_groq_ai(username: str) -> Tuple[bool, str]:
 
     url = "https://api.groq.com/openai/v1/chat/completions"
     prompt = (
-        "Bạn là AI kiểm duyệt tài khoản cho hệ thống Online Judge học sinh (LVTOJ).\n"
-        "Nhiệm vụ: Đánh giá xem username có vi phạm văn hóa học đường (tục tĩu, chửi thề, 18+, bôi nhọ, cờ bạc, lừa đảo) hay không.\n"
-        "Trả về DUY NHẤT một JSON: {\"pass\": true} nếu hợp lệ, hoặc {\"pass\": false, \"reason\": \"lý do ngắn gọn\"} nếu vi phạm."
+        "Bạn là AI chuyên gia kiểm duyệt tên người dùng (username) tiếng Việt cho hệ thống giáo dục học sinh LVTOJ.\n"
+        "Nhiệm vụ: Phát hiện các username vi phạm thuần phong mỹ tục, chửi thề, tục tĩu, 18+, lăng mạ, kể cả viết tắt, viết không dấu (ví dụ: du ma may, dmm, dcm, đụ, lồn, buồi, cặc, vcl, vkl, dit me, đm, v.v.).\n"
+        "BẮT BUỘC trả về DUY NHẤT một JSON hợp lệ dạng: {\"pass\": true} nếu lành mạnh, hoặc {\"pass\": false, \"reason\": \"lý do vi phạm\"} nếu vi phạm."
     )
 
     for raw_key in _get_rotated_keys(groq_keys):
