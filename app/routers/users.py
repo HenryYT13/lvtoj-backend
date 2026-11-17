@@ -1,16 +1,21 @@
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..auth import hash_password, require_admin
 from ..database import get_db
 from ..models import User
-from ..moderation_service import moderate_content
+from ..moderation_service import check_username_with_groq_ai, moderate_content
 from ..schemas import UserOut, UserUpdate
 
 router = APIRouter(prefix="/api/users", tags=["users"])
+
+
+class CheckUsernameInput(BaseModel):
+    username: str
 
 
 @router.get("", response_model=List[UserOut])
@@ -82,6 +87,39 @@ def scan_users_violations(db: Session = Depends(get_db), admin: User = Depends(r
         "scanned_count": len(users),
         "flagged_count": sum(1 for r in results if r["flagged"]),
         "results": results,
+    }
+
+
+@router.post("/scan-usernames-groq")
+def scan_all_usernames_groq(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    """Scan all non-admin usernames using Groq AI and return report for manual review (No auto-ban)."""
+    users = db.scalars(select(User).where(User.id != admin.id)).all()
+    results = []
+    for u in users:
+        is_pass, reason = check_username_with_groq_ai(u.username)
+        results.append({
+            "id": u.id,
+            "username": u.username,
+            "is_flagged": not is_pass,
+            "reason": reason,
+            "role": u.role,
+            "is_banned": bool(u.role == "banned" or getattr(u, "is_banned", False)),
+        })
+    return {
+        "scanned_count": len(users),
+        "flagged_count": sum(1 for r in results if r["is_flagged"]),
+        "results": results,
+    }
+
+
+@router.post("/check-username-groq")
+def check_single_username_groq(body: CheckUsernameInput, _: User = Depends(require_admin)):
+    """Check a single username with Groq AI."""
+    is_pass, reason = check_username_with_groq_ai(body.username)
+    return {
+        "username": body.username,
+        "pass": is_pass,
+        "reason": reason,
     }
 
 

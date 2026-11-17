@@ -1,11 +1,16 @@
 """Content moderation service for LVTOJ.
 Prioritizes on-premise token-based heuristic to avoid false positives (Scunthorpe problem)
-and ensures user data privacy under Decree 13/2023/ND-CP (no data sent to external AI by default).
+and provides on-demand Groq AI username scanning with secured, masked API key handling.
 """
 
+import hashlib
+import json
 import os
 import re
-from typing import Tuple
+import threading
+import urllib.error
+import urllib.request
+from typing import List, Tuple
 
 # Unambiguous standalone vulgar words (exact word boundary match)
 _STANDALONE_VULGAR = {
@@ -21,6 +26,29 @@ _COMPOUND_VULGAR = [
     r"tài\s*xỉu", r"cờ\s*bạc", r"lô\s*đề", r"nhà\s*cái",
     r"kubet", r"thabet", r"casino"
 ]
+
+_groq_scan_idx = 0
+_scan_lock = threading.Lock()
+
+
+def _get_groq_keys() -> List[str]:
+    raw = os.getenv("GROQ_API_KEY", "")
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    if not keys:
+        single = os.getenv("GROQ_API_KEY")
+        if single:
+            keys = [single.strip()]
+    return keys
+
+
+def _get_rotated_keys(keys: List[str]) -> List[str]:
+    global _groq_scan_idx
+    if not keys:
+        return []
+    with _scan_lock:
+        start = _groq_scan_idx % len(keys)
+        _groq_scan_idx = (_groq_scan_idx + 1) % len(keys)
+    return keys[start:] + keys[:start]
 
 
 def check_local_safe_heuristic(text: str) -> Tuple[bool, str]:
@@ -38,7 +66,6 @@ def check_local_safe_heuristic(text: str) -> Tuple[bool, str]:
     # 2. Tokenize words with boundary (supports Vietnamese diacritics and alphanumeric)
     words = re.findall(r"[a-zA-Zà-ỹÀ-Ỹ0-9_-]+", low)
     for raw_w in words:
-        # Normalize separators like underscores or dashes
         sub_tokens = re.split(r"[-_]+", raw_w)
         for t in sub_tokens:
             t = t.strip()
@@ -49,59 +76,74 @@ def check_local_safe_heuristic(text: str) -> Tuple[bool, str]:
 
 
 def moderate_content(text: str, content_type: str = "văn bản") -> Tuple[bool, str]:
-    """Moderate text safely. Runs 100% on-premise by default to protect student privacy.
-
-    Returns:
-        (is_clean: bool, reason: str)
-    """
+    """Moderate text safely. Runs 100% on-premise by default to protect student privacy."""
     cleaned = (text or "").strip()
     if not cleaned:
         return True, ""
 
     # Always run on-premise local check first (0ms, 0 external data transfer)
     is_clean, reason = check_local_safe_heuristic(cleaned)
+    return is_clean, reason
+
+
+def check_username_with_groq_ai(username: str) -> Tuple[bool, str]:
+    """Explicitly call Groq AI to check an individual username on-demand.
+    Secures API keys by masking (gsk_...***) and computing SHA-256 fingerprint in logs.
+    """
+    clean = (username or "").strip()
+    if not clean:
+        return True, "Trống"
+
+    # Fast heuristic first
+    is_clean, reason = check_local_safe_heuristic(clean)
     if not is_clean:
         return False, reason
 
-    # Optional: Only call external AI if explicitly enabled in configuration
-    enable_external = os.getenv("ENABLE_EXTERNAL_AI_MODERATION", "false").lower() in ("true", "1", "yes")
-    if not enable_external:
-        return True, ""
+    groq_keys = _get_groq_keys()
+    if not groq_keys:
+        return True, "Hợp lệ (bộ lọc nội bộ)"
 
-    # If external AI is opted-in, call Groq with strict timeout
-    try:
-        import json
-        import urllib.request
-        groq_key = (os.getenv("GROQ_API_KEY", "").split(",")[0] or "").strip()
-        if not groq_key:
-            return True, ""
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    prompt = (
+        "Bạn là AI kiểm duyệt tài khoản cho hệ thống Online Judge học sinh (LVTOJ).\n"
+        "Nhiệm vụ: Đánh giá xem username có vi phạm văn hóa học đường (tục tĩu, chửi thề, 18+, bôi nhọ, cờ bạc, lừa đảo) hay không.\n"
+        "Trả về DUY NHẤT một JSON: {\"pass\": true} nếu hợp lệ, hoặc {\"pass\": false, \"reason\": \"lý do ngắn gọn\"} nếu vi phạm."
+    )
 
-        url = "https://api.groq.com/openai/v1/chat/completions"
+    for raw_key in _get_rotated_keys(groq_keys):
+        # Mask API key in all internal tracking/logging
+        masked_key = f"{raw_key[:8]}...{raw_key[-4:]}"
+        key_fingerprint = hashlib.sha256(raw_key.encode()).hexdigest()[:12]
+
         payload = {
             "model": "qwen/qwen3.8-27b",
             "messages": [
-                {
-                    "role": "system",
-                    "content": f"Kiểm duyệt {content_type} học đường. Trả về JSON: {{\"pass\": true}} hoặc {{\"pass\": false, \"reason\": \"...\"}}."
-                },
-                {"role": "user", "content": f'Văn bản: "{cleaned}"'}
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": f'Kiểm tra username: "{clean}"'},
             ],
             "response_format": {"type": "json_object"},
-            "max_tokens": 40,
+            "max_tokens": 50,
             "temperature": 0.0,
         }
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            headers={
+                "Authorization": f"Bearer {raw_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            },
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            parsed = json.loads(data["choices"][0]["message"].get("content", "{}"))
-            if not parsed.get("pass", True):
-                return False, str(parsed.get("reason", "Từ ngữ chưa phù hợp"))
-    except Exception:
-        # On any network or AI error, fall back safely to local result
-        pass
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                res = json.loads(data["choices"][0]["message"].get("content", "{}"))
+                is_pass = bool(res.get("pass", True))
+                reason = str(res.get("reason", "Hợp lệ")).strip()
+                return is_pass, reason
+        except Exception as e:
+            # Masked error log protecting the key
+            print(f"[Groq AI Scan] Key {masked_key} (SHA256: {key_fingerprint}) unavailable: {e}")
+            continue
 
-    return True, ""
+    return True, "Hợp lệ"
