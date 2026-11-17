@@ -1,22 +1,92 @@
-from typing import List
+from datetime import datetime, timedelta
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..auth import hash_password, require_admin
+from ..auth import (
+    get_current_user,
+    get_dt_lvt_locked_problem_ids,
+    get_optional_user,
+    has_role_access,
+    hash_password,
+    require_admin,
+)
 from ..database import get_db
-from ..models import User
+from ..models import Problem, Submission, User
 from ..moderation_service import moderate_content
-from ..schemas import UserOut, UserUpdate
+from ..schemas import (
+    UserAboutUpdate,
+    UserOut,
+    UserProfileOut,
+    UserSolvedProblem,
+    UserTempLockRequest,
+    UserUpdate,
+)
 
 router = APIRouter(prefix="/api/users", tags=["users"])
 
 
+@router.get("/profile/{username}", response_model=UserProfileOut)
+def get_user_profile(
+    username: str,
+    db: Session = Depends(get_db),
+    viewer: Optional[User] = Depends(get_optional_user),
+):
+    u = db.scalar(select(User).where(User.username == username))
+    if not u:
+        raise HTTPException(404, "Không tìm thấy người dùng")
+
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    can_view_locked = has_role_access(viewer, "H/S đội tuyển LVT")
+
+    sub_stmt = select(Submission).where(Submission.user_id == u.id)
+    if locked_pids and not can_view_locked:
+        sub_stmt = sub_stmt.where(Submission.problem_id.notin_(locked_pids))
+
+    subs = db.scalars(sub_stmt).all()
+    total_subs = len(subs)
+    ac_subs = sum(1 for s in subs if s.verdict == "AC")
+    solved_pids = list({s.problem_id for s in subs if s.verdict == "AC"})
+
+    solved_problems: List[UserSolvedProblem] = []
+    if solved_pids:
+        probs = db.scalars(select(Problem).where(Problem.id.in_(solved_pids)).order_by(Problem.code)).all()
+        solved_problems = [
+            UserSolvedProblem(id=p.id, code=p.code, title=p.title, difficulty=p.difficulty)
+            for p in probs
+        ]
+
+    return UserProfileOut(
+        id=u.id,
+        username=u.username,
+        role=u.role,
+        team_role=getattr(u, "team_role", "Khác") or "Khác",
+        about_me=getattr(u, "about_me", "") or "",
+        created_at=u.created_at,
+        solved_count=len(solved_problems),
+        total_submissions=total_subs,
+        ac_submissions=ac_subs,
+        solved_problems=solved_problems,
+    )
+
+
+@router.patch("/me/about", response_model=UserOut)
+def update_my_about(
+    body: UserAboutUpdate,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    current.about_me = body.about_me or ""
+    db.commit()
+    db.refresh(current)
+    return current
+
+
 @router.get("", response_model=List[UserOut])
 def list_users(db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    return db.scalars(select(User).order_by(User.id)).all()
+    return db.scalars(select(User).order_by(User.is_approved.asc(), User.id.desc())).all()
 
 
 @router.patch("/{uid}", response_model=UserOut)
@@ -32,15 +102,57 @@ def update_user(uid: int, body: UserUpdate, db: Session = Depends(get_db), admin
             u.is_banned = True
         elif body.role in ["student", "admin"]:
             u.is_banned = False
+    if body.team_role is not None:
+        u.team_role = body.team_role
+    if body.is_approved is not None:
+        u.is_approved = body.is_approved
     if body.is_banned is not None:
         if u.id == admin.id and body.is_banned:
             raise HTTPException(400, "You cannot ban yourself")
         u.is_banned = body.is_banned
         if body.is_banned:
             u.role = "banned"
+    if body.lock_hours is not None:
+        if u.id == admin.id and body.lock_hours > 0:
+            raise HTTPException(400, "You cannot lock yourself")
+        u.locked_until = datetime.utcnow() + timedelta(hours=body.lock_hours) if body.lock_hours > 0 else None
+    elif "locked_until" in body.model_fields_set:
+        u.locked_until = body.locked_until
+    if body.about_me is not None:
+        u.about_me = body.about_me
     if body.password:
         u.password_hash = hash_password(body.password)
     db.commit()
+    db.refresh(u)
+    return u
+
+
+@router.post("/{uid}/approve", response_model=UserOut)
+def approve_user(uid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    u.is_approved = True
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+@router.post("/{uid}/temp-lock", response_model=UserOut)
+def temp_lock_user(
+    uid: int,
+    body: UserTempLockRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    if uid == admin.id and body.hours > 0:
+        raise HTTPException(400, "You cannot lock yourself")
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    u.locked_until = datetime.utcnow() + timedelta(hours=body.hours) if body.hours > 0 else None
+    db.commit()
+    db.refresh(u)
     return u
 
 

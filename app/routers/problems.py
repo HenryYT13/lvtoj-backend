@@ -1,3 +1,4 @@
+from datetime import datetime
 import os
 import random
 import tempfile
@@ -7,9 +8,16 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..auth import get_current_user, get_optional_user, require_admin
+from ..auth import (
+    get_current_user,
+    get_dt_lvt_locked_problem_ids,
+    get_optional_user,
+    has_role_access,
+    require_admin,
+    require_not_temp_locked,
+)
 from ..database import get_db
-from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, TestCase, User
+from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, Submission, TestCase, User
 from ..pdf2md_service import convert_pdf_to_markdown_files
 from ..testgen_service import generate_tests_with_groq
 from ..schemas import (
@@ -45,13 +53,23 @@ def _get(db: Session, pid: Union[int, str]) -> Problem:
 
 
 def _check_access(db: Session, p: Problem, user: Optional[User], contest_id: Optional[int] = None):
-    """If a problem is private, ensure the user is an admin or participating in an active/ended contest containing it."""
-    if p.is_public:
-        return
+    """Ensure user has role access and problem visibility."""
     if user and user.role == "admin":
         return
 
-    from ..models import Exam, ExamProblem
+    # Check direct allowed_role on problem
+    p_role = getattr(p, "allowed_role", None)
+    if p_role and not has_role_access(user, p_role):
+        raise HTTPException(403, f"Bạn cần có role '{p_role}' để truy cập bài tập này.")
+
+    # Check if problem is locked behind H/S đội tuyển LVT via an Exam or Contest
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    if p.id in locked_pids and not has_role_access(user, "H/S đội tuyển LVT"):
+        raise HTTPException(403, "Bạn cần có role 'H/S đội tuyển LVT' để truy cập bài tập này.")
+
+    if p.is_public:
+        return
+
     in_public_exam = db.scalar(
         select(ExamProblem)
         .join(Exam, Exam.id == ExamProblem.exam_id)
@@ -114,14 +132,25 @@ def list_problems(
     min_points: Optional[float] = None,
     max_points: Optional[float] = None,
     include_private: bool = False,
+    dt_lvt: bool = False,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
 ):
     stmt = select(Problem).order_by(Problem.id)
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
 
-    # 1. Privacy filter: public only unless admin explicitly requests include_private
-    if not (user and user.role == "admin" and include_private):
-        stmt = stmt.where(Problem.is_public == True)
+    if dt_lvt:
+        if not has_role_access(user, "H/S đội tuyển LVT"):
+            raise HTTPException(403, "Bạn cần có role 'H/S đội tuyển LVT' để truy cập mục này.")
+        if not locked_pids:
+            return []
+        stmt = stmt.where(Problem.id.in_(locked_pids))
+    else:
+        # 1. Privacy filter: public only unless admin explicitly requests include_private
+        if not (user and user.role == "admin" and include_private):
+            stmt = stmt.where(Problem.is_public == True)
+            if locked_pids:
+                stmt = stmt.where(Problem.id.notin_(locked_pids))
 
     # 2. Filters
     if q:
@@ -226,6 +255,9 @@ def get_random_problem(
     user: Optional[User] = Depends(get_optional_user),
 ):
     stmt = select(Problem.id).where(Problem.is_public == True)
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    if locked_pids:
+        stmt = stmt.where(Problem.id.notin_(locked_pids))
     if user:
         solved = select(Submission.problem_id).where(
             Submission.user_id == user.id, Submission.verdict == "AC"
@@ -274,6 +306,7 @@ def judge_tests(
     user: User = Depends(get_current_user),
 ):
     """All test cases needed by the in-browser judge for a full submission (logged-in users only)."""
+    require_not_temp_locked(user)
     p = _get(db, pid)
     _check_access(db, p, user, contest_id)
     return p.test_cases

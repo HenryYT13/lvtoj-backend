@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
-from ..auth import get_optional_user, require_admin
+from ..auth import get_optional_user, has_role_access, require_admin
 from ..database import get_db
 from ..models import Exam, ExamProblem, Problem, Submission, User
 from ..schemas import (
@@ -164,6 +164,8 @@ def list_exams(
     organizer: Optional[str] = Query(None),
     year: Optional[int] = Query(None),
     hide_completed: bool = Query(False),
+    dt_lvt: bool = Query(False),
+    include_all: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -177,8 +179,17 @@ def list_exams(
         .order_by(Exam.year.desc(), Exam.created_at.desc())
     )
 
-    if not user or user.role != "admin":
-        stmt = stmt.where(Exam.is_public == True)
+    if dt_lvt:
+        if not has_role_access(user, "H/S đội tuyển LVT"):
+            raise HTTPException(403, "Bạn cần có role 'H/S đội tuyển LVT' để truy cập mục này.")
+        stmt = stmt.where(Exam.allowed_role == "H/S đội tuyển LVT")
+        if not user or user.role != "admin":
+            stmt = stmt.where(Exam.is_public == True)
+    else:
+        if not user or user.role != "admin":
+            stmt = stmt.where(Exam.is_public == True)
+        if not (include_all and user and user.role == "admin"):
+            stmt = stmt.where(or_(Exam.allowed_role == None, Exam.allowed_role == ""))
 
     if keyword and keyword.strip():
         kw = f"%{keyword.strip()}%"
@@ -236,6 +247,7 @@ def list_exams(
                 exam_date=exam.exam_date,
                 description=exam.description or "",
                 is_public=exam.is_public,
+                allowed_role=getattr(exam, "allowed_role", None),
                 problem_count=prob_count,
                 total_points=round(total_pts, 2),
                 user_score=round(user_sc, 2),
@@ -281,6 +293,10 @@ def get_exam(
 
     if not exam.is_public and (not user or user.role != "admin"):
         raise HTTPException(status_code=403, detail="Đề thi này chưa được công khai.")
+
+    exam_role = getattr(exam, "allowed_role", None)
+    if exam_role and not has_role_access(user, exam_role):
+        raise HTTPException(status_code=403, detail=f"Đề thi này chỉ dành cho role '{exam_role}'.")
 
     user_scores = _get_user_problem_scores(db, user.id) if user else {}
 
@@ -331,6 +347,7 @@ def get_exam(
         exam_date=exam.exam_date,
         description=exam.description or "",
         is_public=exam.is_public,
+        allowed_role=getattr(exam, "allowed_role", None),
         total_points=round(total_pts, 2),
         user_score=round(user_total_sc, 2),
         user_progress=round(overall_progress, 1),
@@ -358,6 +375,7 @@ def create_exam(
             exam_date=data.exam_date.strip() if data.exam_date else None,
             description=data.description or "",
             is_public=data.is_public,
+            allowed_role=(data.allowed_role or None),
         )
         db.add(exam)
         db.flush()
@@ -372,6 +390,7 @@ def create_exam(
         if data.description is not None:
             exam.description = data.description or ""
         exam.is_public = data.is_public
+        exam.allowed_role = data.allowed_role or None
         # Clear existing problems to refresh linkage
         db.query(ExamProblem).filter(ExamProblem.exam_id == exam.id).delete()
 
@@ -428,6 +447,8 @@ def update_exam(
         exam.description = data.description
     if data.is_public is not None:
         exam.is_public = data.is_public
+    if "allowed_role" in data.model_fields_set:
+        exam.allowed_role = data.allowed_role or None
 
     if data.problems is not None:
         # Clear existing problems and re-add

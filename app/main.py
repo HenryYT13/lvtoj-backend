@@ -21,6 +21,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN points FLOAT DEFAULT 100.0"))
         if "is_public" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN is_public BOOLEAN DEFAULT 1"))
+        if "allowed_role" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN allowed_role VARCHAR(64)"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] problems: {e}")
@@ -30,6 +32,8 @@ with engine.connect() as conn:
         cols = [row[1] for row in conn.execute(text("PRAGMA table_info(submissions)")).fetchall()]
         if "contest_id" not in cols:
             conn.execute(text("ALTER TABLE submissions ADD COLUMN contest_id INTEGER"))
+        if "verdict_source" not in cols:
+            conn.execute(text("ALTER TABLE submissions ADD COLUMN verdict_source VARCHAR(16) DEFAULT 'client'"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] submissions: {e}")
@@ -39,9 +43,27 @@ with engine.connect() as conn:
         cols = [row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()]
         if "is_banned" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN is_banned BOOLEAN DEFAULT 0"))
+        if "team_role" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN team_role VARCHAR(64) DEFAULT 'Khác'"))
+        if "is_approved" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN is_approved BOOLEAN DEFAULT 1"))
+        if "locked_until" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN locked_until DATETIME"))
+        if "about_me" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN about_me TEXT DEFAULT ''"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")
+
+    # 4. Check contests & exams columns
+    for tbl in ("contests", "exams"):
+        try:
+            cols = [row[1] for row in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()]
+            if "allowed_role" not in cols:
+                conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN allowed_role VARCHAR(64)"))
+            conn.commit()
+        except Exception as e:
+            print(f"[migration warning] {tbl}: {e}")
 
 app = FastAPI(title="School OJ API", version="1.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1024)

@@ -13,7 +13,11 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(128))
     role: Mapped[str] = mapped_column(String(16), default="student")  # 'student' | 'admin' | 'banned'
+    team_role: Mapped[str] = mapped_column(String(64), default="Khác")  # 'H/S đội tuyển LVT' | 'Khác'
+    is_approved: Mapped[bool] = mapped_column(Boolean, default=True)
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    about_me: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -29,6 +33,7 @@ class Problem(Base):
     year: Mapped[Optional[int]] = mapped_column(Integer, default=2026, nullable=True, index=True)  # Năm thi
     points: Mapped[float] = mapped_column(Float, default=100.0)  # Điểm số
     is_public: Mapped[bool] = mapped_column(Boolean, default=True)  # Mặc định công khai
+    allowed_role: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     time_limit_ms: Mapped[int] = mapped_column(Integer, default=1000)
     memory_limit_mb: Mapped[int] = mapped_column(Integer, default=1024)
     io_filename: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
@@ -66,6 +71,7 @@ class Contest(Base):
     end_time: Mapped[datetime] = mapped_column(DateTime, index=True)
     password_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)  # Lock bằng mật khẩu
     is_public: Mapped[bool] = mapped_column(Boolean, default=True)
+    allowed_role: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     problems: Mapped[List["ContestProblem"]] = relationship(
@@ -143,6 +149,7 @@ class Exam(Base):
     exam_date: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)  # e.g. "2026-06-24" or "24/06/2026"
     description: Mapped[str] = mapped_column(Text, default="")
     is_public: Mapped[bool] = mapped_column(Boolean, default=True)
+    allowed_role: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     problems: Mapped[List["ExamProblem"]] = relationship(

@@ -1,13 +1,21 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from ..auth import get_current_user, get_optional_user
+from ..auth import (
+    get_current_user,
+    get_dt_lvt_locked_problem_ids,
+    get_optional_user,
+    has_role_access,
+    require_admin,
+    require_not_temp_locked,
+)
 from ..database import get_db
 from ..models import Problem, Submission, User
 from ..schemas import SubmissionCreate, SubmissionDetail, SubmissionOut
+from .problems import _check_access
 
 router = APIRouter(prefix="/api/submissions", tags=["submissions"])
 
@@ -44,9 +52,11 @@ def create_submission(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    require_not_temp_locked(user)
     p = db.get(Problem, body.problem_id)
     if not p:
         raise HTTPException(404, "Problem not found")
+    _check_access(db, p, user, body.contest_id)
     if body.passed_tests > body.total_tests:
         raise HTTPException(400, "passed_tests > total_tests")
 
@@ -67,17 +77,31 @@ def list_submissions(
     verdict: Optional[str] = None,
     language: Optional[str] = None,
     mine: bool = False,
+    dt_lvt: bool = False,
+    include_all: bool = False,
     since_id: Optional[int] = Query(None, description="Only return submissions with id > since_id (for live polling)"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current: Optional[User] = Depends(get_optional_user),
 ):
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    if dt_lvt:
+        if not has_role_access(current, "H/S đội tuyển LVT"):
+            raise HTTPException(403, "Bạn cần có role 'H/S đội tuyển LVT' để xem các bài nộp này.")
+        if not locked_pids:
+            return []
+
     stmt = (
         select(Submission)
         .options(joinedload(Submission.user), joinedload(Submission.problem))
         .order_by(Submission.id.desc())
     )
+
+    if dt_lvt:
+        stmt = stmt.where(Submission.problem_id.in_(locked_pids))
+    elif locked_pids and not (include_all and current and current.role == "admin"):
+        stmt = stmt.where(Submission.problem_id.notin_(locked_pids))
 
     if mine:
         if not current:
@@ -109,4 +133,22 @@ def get_submission(
     s = db.get(Submission, sid)
     if not s:
         raise HTTPException(404, "Submission not found")
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    if s.problem_id in locked_pids:
+        if not current or (current.role != "admin" and current.id != s.user_id):
+            raise HTTPException(403, "Chỉ Admin và người nộp bài mới có thể xem mã nguồn bài nộp ĐT LVT.")
     return _out(s, detail=True)
+
+
+@router.delete("/{sid}", status_code=204)
+def delete_submission(
+    sid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    s = db.get(Submission, sid)
+    if not s:
+        raise HTTPException(404, "Submission not found")
+    db.delete(s)
+    db.commit()
+    return Response(status_code=204)

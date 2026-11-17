@@ -2,11 +2,11 @@ from datetime import datetime
 from typing import Dict, List, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from .. import config
-from ..auth import get_current_user, get_optional_user, hash_password, require_admin, verify_password
+from ..auth import get_current_user, get_optional_user, has_role_access, hash_password, require_admin, verify_password
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, User
 from ..schemas import (
@@ -42,12 +42,23 @@ def _get_contest(db: Session, cid: int) -> Contest:
 
 @router.get("", response_model=List[ContestListItem])
 def list_contests(
+    dt_lvt: bool = Query(False),
+    include_all: bool = Query(False),
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
 ):
     stmt = select(Contest).order_by(Contest.start_time.desc())
-    if not user or user.role != "admin":
-        stmt = stmt.where(Contest.is_public == True)
+    if dt_lvt:
+        if not has_role_access(user, "H/S đội tuyển LVT"):
+            raise HTTPException(403, "Bạn cần có role 'H/S đội tuyển LVT' để truy cập mục này.")
+        stmt = stmt.where(Contest.allowed_role == "H/S đội tuyển LVT")
+        if not user or user.role != "admin":
+            stmt = stmt.where(Contest.is_public == True)
+    else:
+        if not user or user.role != "admin":
+            stmt = stmt.where(Contest.is_public == True)
+        if not (include_all and user and user.role == "admin"):
+            stmt = stmt.where(or_(Contest.allowed_role == None, Contest.allowed_role == ""))
     contests = db.scalars(stmt).all()
 
     joined_ids = set()
@@ -69,6 +80,7 @@ def list_contests(
                 end_time=c.end_time,
                 has_password=bool(c.password_hash),
                 is_public=c.is_public,
+                allowed_role=getattr(c, "allowed_role", None),
                 problem_count=prob_count,
                 participant_count=part_count,
                 status=_status(c.start_time, c.end_time),
@@ -144,6 +156,7 @@ def _to_detail(c: Contest, db: Session, user: Optional[User]) -> ContestDetail:
         end_time=c.end_time,
         has_password=has_pwd,
         is_public=c.is_public,
+        allowed_role=getattr(c, "allowed_role", None),
         status=status,
         is_joined=is_joined,
         problems=prob_items,
@@ -157,6 +170,9 @@ def get_contest(
     user: Optional[User] = Depends(get_optional_user),
 ):
     c = _get_contest(db, cid)
+    c_role = getattr(c, "allowed_role", None)
+    if c_role and not has_role_access(user, c_role):
+        raise HTTPException(403, f"Kỳ thi này chỉ dành cho role '{c_role}'.")
     return _to_detail(c, db, user)
 
 
@@ -168,6 +184,9 @@ def unlock_contest(
     user: User = Depends(get_current_user),
 ):
     c = _get_contest(db, cid)
+    c_role = getattr(c, "allowed_role", None)
+    if c_role and not has_role_access(user, c_role):
+        raise HTTPException(403, f"Kỳ thi này chỉ dành cho role '{c_role}'.")
     if c.password_hash:
         if not verify_password(body.password, c.password_hash):
             raise HTTPException(400, "Mật khẩu không chính xác")
@@ -325,6 +344,7 @@ def create_contest(
         end_time=body.end_time,
         password_hash=pwd_hash,
         is_public=body.is_public,
+        allowed_role=(body.allowed_role or None),
     )
     db.add(c)
     db.commit()

@@ -1,15 +1,16 @@
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Set
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES
 from .database import get_db
-from .models import User
+from .models import Contest, ContestProblem, Exam, ExamProblem, Problem, User
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
@@ -44,6 +45,8 @@ def get_current_user(user: Optional[User] = Depends(get_optional_user)) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated", headers={"WWW-Authenticate": "Bearer"})
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đã bị khóa (banned) do vi phạm quy tắc cộng đồng.")
+    if not getattr(user, "is_approved", True):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đang chờ Admin duyệt.")
     return user
 
 
@@ -51,3 +54,53 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
     if user.role != "admin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
     return user
+
+
+def is_user_temp_locked(user: Optional[User]) -> bool:
+    if not user or user.role == "admin":
+        return False
+    locked_until = getattr(user, "locked_until", None)
+    return bool(locked_until and locked_until > datetime.utcnow())
+
+
+def require_not_temp_locked(user: User) -> None:
+    if is_user_temp_locked(user):
+        until_str = user.locked_until.strftime("%H:%M %d/%m/%Y UTC")
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"Tài khoản của bạn đang bị khoá tạm thời đến {until_str}. Bạn vẫn có thể xem đề nhưng không thể thử test hay nộp bài.",
+        )
+
+
+def has_role_access(user: Optional[User], allowed_role: Optional[str]) -> bool:
+    if not allowed_role:
+        return True
+    if not user:
+        return False
+    if user.role == "admin":
+        return True
+    if not getattr(user, "is_approved", True) or user.role == "banned" or getattr(user, "is_banned", False):
+        return False
+    return getattr(user, "team_role", "Khác") == allowed_role
+
+
+def get_dt_lvt_locked_problem_ids(db: Session) -> Set[int]:
+    """Return problem IDs locked behind 'H/S đội tuyển LVT' (directly or via Exam/Contest)."""
+    pids: Set[int] = set(
+        db.scalars(select(Problem.id).where(Problem.allowed_role == "H/S đội tuyển LVT")).all()
+    )
+    pids.update(
+        db.scalars(
+            select(ExamProblem.problem_id)
+            .join(Exam, Exam.id == ExamProblem.exam_id)
+            .where(Exam.allowed_role == "H/S đội tuyển LVT")
+        ).all()
+    )
+    pids.update(
+        db.scalars(
+            select(ContestProblem.problem_id)
+            .join(Contest, Contest.id == ContestProblem.contest_id)
+            .where(Contest.allowed_role == "H/S đội tuyển LVT")
+        ).all()
+    )
+    return pids

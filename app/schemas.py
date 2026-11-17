@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
 Language = Literal["cpp17", "python3"]
+TeamRole = Literal["H/S đội tuyển LVT", "Khác"]
 
 
 class ORM(BaseModel):
@@ -22,19 +23,62 @@ class UserOut(ORM):
     id: int
     username: str
     role: str
+    team_role: str = "Khác"
+    is_approved: bool = True
     is_banned: bool = False
+    locked_until: Optional[datetime] = None
+    about_me: str = ""
     created_at: datetime
 
 
 class UserUpdate(BaseModel):
     role: Optional[Literal["student", "admin", "banned"]] = None
+    team_role: Optional[TeamRole] = None
+    is_approved: Optional[bool] = None
     is_banned: Optional[bool] = None
+    lock_hours: Optional[float] = Field(default=None, ge=0, le=8760)
+    locked_until: Optional[datetime] = None
+    about_me: Optional[str] = Field(default=None, max_length=15000)
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+
+class UserAboutUpdate(BaseModel):
+    about_me: str = Field(default="", max_length=15000)
+
+
+class UserTempLockRequest(BaseModel):
+    hours: float = Field(ge=0, le=8760)
+
+
+class UserSolvedProblem(BaseModel):
+    id: int
+    code: str
+    title: str
+    difficulty: str
+
+
+class UserProfileOut(BaseModel):
+    id: int
+    username: str
+    role: str
+    team_role: str = "Khác"
+    about_me: str = ""
+    created_at: datetime
+    solved_count: int = 0
+    total_submissions: int = 0
+    ac_submissions: int = 0
+    solved_problems: List[UserSolvedProblem] = []
 
 
 class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    user: UserOut
+
+
+class RegisterResponse(BaseModel):
+    pending: bool = True
+    message: str
     user: UserOut
 
 
@@ -81,6 +125,7 @@ class ProblemBase(BaseModel):
     year: Optional[int] = Field(default=2026, ge=1990, le=2100)
     points: float = 100.0
     is_public: bool = True
+    allowed_role: Optional[str] = None
     time_limit_ms: int = Field(default=1000, ge=100, le=20000)
     memory_limit_mb: int = Field(default=1024, ge=16, le=2048)
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
@@ -125,6 +170,7 @@ class ProblemUpdate(BaseModel):
     year: Optional[int] = Field(default=None, ge=1990, le=2100)
     points: Optional[float] = None
     is_public: Optional[bool] = None
+    allowed_role: Optional[str] = None
     time_limit_ms: Optional[int] = Field(default=None, ge=100, le=20000)
     memory_limit_mb: Optional[int] = Field(default=None, ge=16, le=2048)
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
@@ -163,6 +209,7 @@ class ProblemListItem(ORM):
     year: Optional[int] = 2026
     points: float = 100.0
     is_public: bool = True
+    allowed_role: Optional[str] = None
     solved: bool = False
     attempted: bool = False
     solved_count: int = 0
@@ -197,6 +244,7 @@ class ContestListItem(ORM):
     end_time: datetime
     has_password: bool
     is_public: bool
+    allowed_role: Optional[str] = None
     problem_count: int
     participant_count: int
     status: Literal["upcoming", "active", "ended"]
@@ -212,6 +260,7 @@ class ContestDetail(ORM):
     end_time: datetime
     has_password: bool
     is_public: bool
+    allowed_role: Optional[str] = None
     status: Literal["upcoming", "active", "ended"]
     is_joined: bool
     problems: List[ContestProblemItem] = []
@@ -225,6 +274,7 @@ class ContestCreate(BaseModel):
     end_time: datetime
     password: Optional[str] = None
     is_public: bool = True
+    allowed_role: Optional[str] = None
 
 
 class ContestUpdate(BaseModel):
@@ -235,6 +285,7 @@ class ContestUpdate(BaseModel):
     end_time: Optional[datetime] = None
     password: Optional[str] = None  # None = keep unchanged, "" = remove password
     is_public: Optional[bool] = None
+    allowed_role: Optional[str] = None
 
 
 class ContestProblemAdd(BaseModel):
@@ -367,6 +418,7 @@ class ExamListItem(BaseModel):
     exam_date: Optional[str] = None
     description: str = ""
     is_public: bool = True
+    allowed_role: Optional[str] = None
     problem_count: int = 0
     total_points: float = 0.0
     user_score: float = 0.0
@@ -385,6 +437,7 @@ class ExamDetail(BaseModel):
     exam_date: Optional[str] = None
     description: str = ""
     is_public: bool = True
+    allowed_role: Optional[str] = None
     total_points: float = 0.0
     user_score: float = 0.0
     user_progress: float = 0.0
@@ -408,6 +461,7 @@ class ExamCreate(BaseModel):
     exam_date: Optional[str] = None
     description: Optional[str] = ""
     is_public: bool = True
+    allowed_role: Optional[str] = None
     problems: List[ExamProblemInput] = []
 
 
@@ -421,6 +475,7 @@ class ExamUpdate(BaseModel):
     exam_date: Optional[str] = None
     description: Optional[str] = None
     is_public: Optional[bool] = None
+    allowed_role: Optional[str] = None
     problems: Optional[List[ExamProblemInput]] = None
 
 
