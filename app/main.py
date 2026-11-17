@@ -5,7 +5,7 @@ from sqlalchemy import text
 
 from .config import CORS_ORIGINS
 from .database import Base, engine
-from .routers import auth, contests, exams, leaderboard, problems, submissions, users
+from .routers import auth, comments, contests, exams, leaderboard, problems, submissions, users
 
 # Create new tables
 Base.metadata.create_all(bind=engine)
@@ -34,6 +34,15 @@ with engine.connect() as conn:
     except Exception as e:
         print(f"[migration warning] submissions: {e}")
 
+    # 3. Check users columns
+    try:
+        cols = [row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()]
+        if "is_banned" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN is_banned BOOLEAN DEFAULT 0"))
+        conn.commit()
+    except Exception as e:
+        print(f"[migration warning] users: {e}")
+
 app = FastAPI(title="School OJ API", version="1.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(
@@ -44,7 +53,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for r in (auth, problems, contests, exams, submissions, leaderboard, users):
+for r in (auth, problems, contests, exams, submissions, leaderboard, users, comments):
     app.include_router(r.router)
 
 

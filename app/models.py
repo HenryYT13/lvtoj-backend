@@ -12,7 +12,8 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(128))
-    role: Mapped[str] = mapped_column(String(16), default="student")  # 'student' | 'admin'
+    role: Mapped[str] = mapped_column(String(16), default="student")  # 'student' | 'admin' | 'banned'
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -160,4 +161,20 @@ class ExamProblem(Base):
     problem: Mapped[Problem] = relationship(back_populates="exam_links")
 
     __table_args__ = (UniqueConstraint("exam_id", "problem_id", name="uq_exam_problem"),)
+
+
+# ==========================================
+# COMMENTS (Bình luận / Thảo luận bài tập)
+# ==========================================
+class Comment(Base):
+    __tablename__ = "comments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    user: Mapped[User] = relationship()
+    problem: Mapped[Problem] = relationship()
+
 

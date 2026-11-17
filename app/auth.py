@@ -42,6 +42,8 @@ def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session
 def get_current_user(user: Optional[User] = Depends(get_optional_user)) -> User:
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated", headers={"WWW-Authenticate": "Bearer"})
+    if user.role == "banned" or getattr(user, "is_banned", False):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đã bị khóa (banned) do vi phạm quy tắc cộng đồng.")
     return user
 
 

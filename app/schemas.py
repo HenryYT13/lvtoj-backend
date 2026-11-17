@@ -22,11 +22,13 @@ class UserOut(ORM):
     id: int
     username: str
     role: str
+    is_banned: bool = False
     created_at: datetime
 
 
 class UserUpdate(BaseModel):
-    role: Optional[Literal["student", "admin"]] = None
+    role: Optional[Literal["student", "admin", "banned"]] = None
+    is_banned: Optional[bool] = None
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
 
 
@@ -34,6 +36,21 @@ class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserOut
+
+
+# ---- comments ----
+class CommentCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class CommentOut(ORM):
+    id: int
+    problem_id: int
+    user_id: int
+    username: str
+    user_role: str
+    content: str
+    created_at: datetime
 
 
 # ---- test cases ----
