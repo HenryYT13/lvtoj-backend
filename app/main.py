@@ -51,6 +51,10 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN locked_until DATETIME"))
         if "about_me" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN about_me TEXT DEFAULT ''"))
+        if "display_name" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN display_name VARCHAR(64)"))
+        if "pending_username" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN pending_username VARCHAR(32)"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

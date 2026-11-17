@@ -11,6 +11,8 @@ class User(Base):
     __tablename__ = "users"
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    display_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    pending_username: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None)
     password_hash: Mapped[str] = mapped_column(String(128))
     role: Mapped[str] = mapped_column(String(16), default="student")  # 'student' | 'admin' | 'banned'
     team_role: Mapped[str] = mapped_column(String(64), default="Khác")  # 'H/S đội tuyển LVT' | 'Khác'

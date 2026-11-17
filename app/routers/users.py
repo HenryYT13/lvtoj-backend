@@ -20,6 +20,7 @@ from ..schemas import (
     UserAboutUpdate,
     UserOut,
     UserProfileOut,
+    UserProfileUpdate,
     UserSolvedProblem,
     UserTempLockRequest,
     UserUpdate,
@@ -58,9 +59,12 @@ def get_user_profile(
             for p in probs
         ]
 
+    can_see_pending = viewer is not None and (viewer.id == u.id or viewer.role == "admin")
     return UserProfileOut(
         id=u.id,
         username=u.username,
+        display_name=getattr(u, "display_name", None),
+        pending_username=getattr(u, "pending_username", None) if can_see_pending else None,
         role=u.role,
         team_role=getattr(u, "team_role", "Khác") or "Khác",
         about_me=getattr(u, "about_me", "") or "",
@@ -82,6 +86,64 @@ def update_my_about(
     db.commit()
     db.refresh(current)
     return current
+
+
+@router.patch("/me/profile", response_model=UserOut)
+def update_my_profile(
+    body: UserProfileUpdate,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    if body.display_name is not None:
+        dn = body.display_name.strip()
+        current.display_name = dn or None
+
+    if body.new_username is not None:
+        new_u = body.new_username.strip()
+        if new_u != current.username:
+            existing = db.scalar(select(User).where(User.username == new_u, User.id != current.id))
+            if existing:
+                raise HTTPException(400, f"Username '{new_u}' đã tồn tại")
+            pending_existing = db.scalar(select(User).where(User.pending_username == new_u, User.id != current.id))
+            if pending_existing:
+                raise HTTPException(400, f"Username '{new_u}' đang được người khác yêu cầu")
+            if current.role == "admin":
+                current.username = new_u
+                current.pending_username = None
+            else:
+                current.pending_username = new_u
+
+    db.commit()
+    db.refresh(current)
+    return current
+
+
+@router.post("/{uid}/approve-username", response_model=UserOut)
+def approve_username_change(uid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    if not u.pending_username:
+        raise HTTPException(400, "Người dùng này không có yêu cầu đổi username nào")
+    existing = db.scalar(select(User).where(User.username == u.pending_username, User.id != u.id))
+    if existing:
+        raise HTTPException(400, f"Username '{u.pending_username}' đã được sử dụng")
+    u.username = u.pending_username
+    u.pending_username = None
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+@router.post("/{uid}/reject-username", response_model=UserOut)
+def reject_username_change(uid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    u.pending_username = None
+    db.commit()
+    db.refresh(u)
+    return u
 
 
 @router.get("", response_model=List[UserOut])

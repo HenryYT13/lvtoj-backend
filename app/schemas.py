@@ -22,6 +22,8 @@ class UserCreate(BaseModel):
 class UserOut(ORM):
     id: int
     username: str
+    display_name: Optional[str] = None
+    pending_username: Optional[str] = None
     role: str
     team_role: str = "Khác"
     is_approved: bool = True
@@ -46,6 +48,16 @@ class UserAboutUpdate(BaseModel):
     about_me: str = Field(default="", max_length=15000)
 
 
+class UserProfileUpdate(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=64)
+    new_username: Optional[str] = Field(default=None, min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
 class UserTempLockRequest(BaseModel):
     hours: float = Field(ge=0, le=8760)
 
@@ -60,6 +72,8 @@ class UserSolvedProblem(BaseModel):
 class UserProfileOut(BaseModel):
     id: int
     username: str
+    display_name: Optional[str] = None
+    pending_username: Optional[str] = None
     role: str
     team_role: str = "Khác"
     about_me: str = ""

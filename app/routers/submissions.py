@@ -140,6 +140,16 @@ def get_submission(
     return _out(s, detail=True)
 
 
+@router.delete("", status_code=204)
+def delete_all_submissions(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    db.query(Submission).delete()
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.delete("/{sid}", status_code=204)
 def delete_submission(
     sid: int,

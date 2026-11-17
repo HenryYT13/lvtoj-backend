@@ -7,7 +7,7 @@ from ..auth import create_access_token, get_current_user, hash_password, verify_
 from ..database import get_db
 from ..models import User
 from ..moderation_service import moderate_content
-from ..schemas import RegisterResponse, Token, UserCreate, UserOut
+from ..schemas import ChangePasswordRequest, RegisterResponse, Token, UserCreate, UserOut
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -51,3 +51,16 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
 @router.get("/me", response_model=UserOut)
 def me(user: User = Depends(get_current_user)):
     return user
+
+
+@router.post("/change-password")
+def change_password(
+    body: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(400, "Mật khẩu hiện tại không chính xác")
+    user.password_hash = hash_password(body.new_password)
+    db.commit()
+    return {"status": "ok", "message": "Đổi mật khẩu thành công"}
