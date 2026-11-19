@@ -400,6 +400,8 @@ def create_exam(
             continue
         if data.is_public:
             prob.is_public = True
+        if exam.allowed_role:
+            prob.allowed_role = exam.allowed_role
         ep = ExamProblem(
             exam_id=exam.id,
             problem_id=p_in.problem_id,
@@ -459,6 +461,8 @@ def update_exam(
                 continue
             if exam.is_public:
                 prob.is_public = True
+            if exam.allowed_role:
+                prob.allowed_role = exam.allowed_role
             ep = ExamProblem(
                 exam_id=exam.id,
                 problem_id=p_in.problem_id,
@@ -466,6 +470,10 @@ def update_exam(
                 order_index=p_in.order_index if p_in.order_index is not None else idx,
             )
             db.add(ep)
+    elif "allowed_role" in data.model_fields_set and exam.allowed_role:
+        for ep in exam.problems:
+            if ep.problem:
+                ep.problem.allowed_role = exam.allowed_role
 
     db.commit()
     db.refresh(exam)

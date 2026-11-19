@@ -17,6 +17,7 @@ class ORM(BaseModel):
 class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
     password: str = Field(min_length=6, max_length=128)
+    accepted_privacy: bool = False
 
 
 class UserOut(ORM):
@@ -345,6 +346,13 @@ class DirectoryImportRequest(BaseModel):
 class BulkProblemCreateRequest(BaseModel):
     problems: List[ProblemCreate]
 
+class SubmissionJudgeCreate(BaseModel):
+    problem_id: int
+    language: Language
+    source_code: str = Field(max_length=65536)
+    contest_id: Optional[int] = None
+
+
 class SubmissionCreate(BaseModel):
     problem_id: int
     language: Language
@@ -376,6 +384,11 @@ class SubmissionOut(ORM):
 
 class SubmissionDetail(SubmissionOut):
     source_code: str
+
+
+class SubmissionJudgeOut(SubmissionOut):
+    compile_output: str = ""
+    test_results: List[dict] = []
 
 
 class LeaderboardRow(BaseModel):

@@ -1,0 +1,15 @@
+services:
+  judge:
+    build: .
+    container_name: lvtoj-judge
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      - JUDGE_API_TOKEN=${JUDGE_API_TOKEN:-change-this-judge-token}
+    mem_limit: 1536m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,exec,nosuid,size=512m

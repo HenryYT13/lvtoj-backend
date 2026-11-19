@@ -14,6 +14,11 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 @router.post("/register", response_model=RegisterResponse, status_code=201)
 def register(body: UserCreate, db: Session = Depends(get_db)):
+    if not body.accepted_privacy:
+        raise HTTPException(
+            400,
+            "Bạn phải chấp nhận điều khoản riêng tư và xác nhận đã được phụ huynh / người giám hộ cho phép.",
+        )
     if db.scalar(select(User).where(User.username == body.username)):
         raise HTTPException(400, "Tên đăng nhập đã được sử dụng")
 

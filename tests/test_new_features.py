@@ -109,7 +109,14 @@ class TestNewFeatures(unittest.TestCase):
         self.db.close()
 
     def test_1_registration_requires_admin_approval(self):
-        r = self.client.post("/api/auth/register", json={"username": "nf_pending", "password": "password123"})
+        # Must fail if accepted_privacy is False
+        r_fail = self.client.post("/api/auth/register", json={"username": "nf_pending", "password": "password123"})
+        self.assertEqual(r_fail.status_code, 400)
+
+        r = self.client.post(
+            "/api/auth/register",
+            json={"username": "nf_pending", "password": "password123", "accepted_privacy": True},
+        )
         self.assertEqual(r.status_code, 201)
         data = r.json()
         self.assertTrue(data["pending"])

@@ -1,9 +1,13 @@
+import json
+import urllib.error
+import urllib.request
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from .. import config
 from ..auth import (
     get_current_user,
     get_dt_lvt_locked_problem_ids,
@@ -14,16 +18,24 @@ from ..auth import (
 )
 from ..database import get_db
 from ..models import Problem, Submission, User
-from ..schemas import SubmissionCreate, SubmissionDetail, SubmissionOut
+from ..schemas import (
+    SubmissionCreate,
+    SubmissionDetail,
+    SubmissionJudgeCreate,
+    SubmissionJudgeOut,
+    SubmissionOut,
+)
 from .problems import _check_access
 
 router = APIRouter(prefix="/api/submissions", tags=["submissions"])
 
 
 SELF_REPORTED_NOTE = "Kết quả do trình duyệt tự báo, chưa được kiểm chứng trên máy chủ."
+SERVER_JUDGED_NOTE = "Kết quả được chấm trực tiếp trên máy chủ (Docker Sandbox)."
 
 
 def _out(s: Submission, detail: bool = False):
+    v_source = getattr(s, "verdict_source", None) or "client"
     data = dict(
         id=s.id,
         user_id=s.user_id,
@@ -34,8 +46,8 @@ def _out(s: Submission, detail: bool = False):
         contest_id=s.contest_id,
         language=s.language,
         verdict=s.verdict,
-        verdict_source=getattr(s, "verdict_source", None) or "client",
-        note=SELF_REPORTED_NOTE,
+        verdict_source=v_source,
+        note=SERVER_JUDGED_NOTE if v_source == "server" else SELF_REPORTED_NOTE,
         execution_time_ms=s.execution_time_ms,
         passed_tests=s.passed_tests,
         total_tests=s.total_tests,
@@ -44,6 +56,87 @@ def _out(s: Submission, detail: bool = False):
     if detail:
         return SubmissionDetail(source_code=s.source_code, **data)
     return SubmissionOut(**data)
+
+
+def _call_docker_judge(p: Problem, language: str, source_code: str) -> dict:
+    if not config.JUDGE_SERVER_URL:
+        raise HTTPException(
+            501,
+            detail={
+                "code": "JUDGE_NOT_CONFIGURED",
+                "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.",
+            },
+        )
+    payload = {
+        "language": language,
+        "source_code": source_code,
+        "time_limit_ms": p.time_limit_ms or 1000,
+        "memory_limit_mb": p.memory_limit_mb or 512,
+        "io_filename": p.io_filename,
+        "test_cases": [
+            {
+                "id": tc.id,
+                "input_data": tc.input_data or "",
+                "expected_output": tc.expected_output or "",
+            }
+            for tc in (p.test_cases or [])
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if config.JUDGE_API_TOKEN:
+        headers["X-Judge-Token"] = config.JUDGE_API_TOKEN
+
+    req = urllib.request.Request(
+        f"{config.JUDGE_SERVER_URL}/judge",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="ignore")
+        raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
+    except Exception as e:
+        raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
+
+
+@router.post("/judge", response_model=SubmissionJudgeOut, status_code=201)
+def judge_and_create_submission(
+    body: SubmissionJudgeCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    require_not_temp_locked(user)
+    p = db.get(Problem, body.problem_id)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    _check_access(db, p, user, body.contest_id)
+
+    res = _call_docker_judge(p, body.language, body.source_code)
+    s = Submission(
+        user_id=user.id,
+        problem_id=p.id,
+        contest_id=body.contest_id,
+        language=body.language,
+        source_code=body.source_code,
+        verdict=res.get("verdict", "RTE"),
+        verdict_source="server",
+        execution_time_ms=int(res.get("execution_time_ms", 0)),
+        passed_tests=int(res.get("passed_tests", 0)),
+        total_tests=int(res.get("total_tests", len(p.test_cases or []))),
+    )
+    db.add(s)
+    db.commit()
+    db.refresh(s)
+    s.user, s.problem = user, p
+    out_dict = _out(s).model_dump()
+    return SubmissionJudgeOut(
+        **out_dict,
+        compile_output=res.get("compile_output", "") or "",
+        test_results=res.get("test_results", []) or [],
+    )
 
 
 @router.post("", response_model=SubmissionOut, status_code=201)
@@ -57,6 +150,28 @@ def create_submission(
     if not p:
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, body.contest_id)
+
+    # Khi Docker Judge Server được bật, KHÔNG chấp nhận verdict tự báo từ client (chống fake AC qua curl)
+    if config.JUDGE_SERVER_URL:
+        res = _call_docker_judge(p, body.language, body.source_code)
+        s = Submission(
+            user_id=user.id,
+            problem_id=p.id,
+            contest_id=body.contest_id,
+            language=body.language,
+            source_code=body.source_code,
+            verdict=res.get("verdict", "RTE"),
+            verdict_source="server",
+            execution_time_ms=int(res.get("execution_time_ms", 0)),
+            passed_tests=int(res.get("passed_tests", 0)),
+            total_tests=int(res.get("total_tests", len(p.test_cases or []))),
+        )
+        db.add(s)
+        db.commit()
+        db.refresh(s)
+        s.user, s.problem = user, p
+        return _out(s)
+
     if body.passed_tests > body.total_tests:
         raise HTTPException(400, "passed_tests > total_tests")
 
