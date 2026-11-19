@@ -58,7 +58,7 @@ def _out(s: Submission, detail: bool = False):
     return SubmissionOut(**data)
 
 
-def _call_docker_judge(p: Problem, language: str, source_code: str) -> dict:
+def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: Optional[List] = None) -> dict:
     if not config.JUDGE_SERVER_URL:
         raise HTTPException(
             501,
@@ -67,6 +67,7 @@ def _call_docker_judge(p: Problem, language: str, source_code: str) -> dict:
                 "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.",
             },
         )
+    tcs = test_cases if test_cases is not None else (p.test_cases or [])
     payload = {
         "language": language,
         "source_code": source_code,
@@ -75,11 +76,11 @@ def _call_docker_judge(p: Problem, language: str, source_code: str) -> dict:
         "io_filename": p.io_filename,
         "test_cases": [
             {
-                "id": tc.id,
-                "input_data": tc.input_data or "",
-                "expected_output": tc.expected_output or "",
+                "id": tc.get("id") if isinstance(tc, dict) else tc.id,
+                "input_data": (tc.get("input_data") if isinstance(tc, dict) else tc.input_data) or "",
+                "expected_output": (tc.get("expected_output") if isinstance(tc, dict) else tc.expected_output) or "",
             }
-            for tc in (p.test_cases or [])
+            for tc in tcs
         ],
     }
     headers = {"Content-Type": "application/json"}
@@ -100,6 +101,47 @@ def _call_docker_judge(p: Problem, language: str, source_code: str) -> dict:
         raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
     except Exception as e:
         raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
+
+
+@router.post("/sample")
+def run_sample_on_server(
+    body: SubmissionJudgeCreate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    if user:
+        require_not_temp_locked(user)
+    p = db.get(Problem, body.problem_id)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    _check_access(db, p, user, body.contest_id)
+
+    samples = [tc for tc in (p.test_cases or []) if tc.is_sample]
+    if not samples and (p.sample_input or p.sample_output):
+        samples = [{"id": 0, "input_data": p.sample_input or "", "expected_output": p.sample_output or ""}]
+
+    res = _call_docker_judge(p, body.language, body.source_code, test_cases=samples)
+    enriched = []
+    for idx, r in enumerate(res.get("test_results", [])):
+        tc = samples[idx] if idx < len(samples) else None
+        inp = (tc.get("input_data") if isinstance(tc, dict) else getattr(tc, "input_data", "")) if tc else ""
+        exp = (tc.get("expected_output") if isinstance(tc, dict) else getattr(tc, "expected_output", "")) if tc else ""
+        enriched.append({
+            "verdict": r.get("verdict"),
+            "time_ms": r.get("time_ms", 0),
+            "input": inp,
+            "expected": exp,
+            "output": r.get("output", ""),
+            "stderr": r.get("stderr", ""),
+        })
+    return {
+        "verdict": res.get("verdict", "AC"),
+        "execution_time_ms": int(res.get("execution_time_ms", 0)),
+        "passed_tests": int(res.get("passed_tests", 0)),
+        "total_tests": int(res.get("total_tests", len(samples))),
+        "compile_output": res.get("compile_output", "") or "",
+        "test_results": enriched,
+    }
 
 
 @router.post("/judge", response_model=SubmissionJudgeOut, status_code=201)

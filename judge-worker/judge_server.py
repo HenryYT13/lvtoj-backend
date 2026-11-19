@@ -111,12 +111,24 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
 
         for idx, tc in enumerate(body.test_cases):
             run_dir = tempfile.mkdtemp(dir=workdir)
-            inp_file = os.path.join(run_dir, f"{io_slug}.INP") if io_slug else None
-            out_file = os.path.join(run_dir, f"{io_slug}.OUT") if io_slug else None
-
-            if inp_file:
-                with open(inp_file, "w", encoding="utf-8") as f:
-                    f.write(tc.input_data or "")
+            inp_names = []
+            out_names = []
+            if io_slug:
+                inp_names = list(dict.fromkeys([
+                    f"{io_slug.upper()}.INP",
+                    f"{io_slug.upper()}.inp",
+                    f"{io_slug.lower()}.inp",
+                    f"{io_slug.lower()}.INP",
+                ]))
+                out_names = list(dict.fromkeys([
+                    f"{io_slug.upper()}.OUT",
+                    f"{io_slug.upper()}.out",
+                    f"{io_slug.lower()}.out",
+                    f"{io_slug.lower()}.OUT",
+                ]))
+                for fname in inp_names:
+                    with open(os.path.join(run_dir, fname), "w", encoding="utf-8") as f:
+                        f.write(tc.input_data or "")
 
             t0 = time.perf_counter()
             verdict = "AC"
@@ -126,7 +138,7 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
                 proc = subprocess.run(
                     cmd,
                     cwd=run_dir,
-                    input=None if inp_file else (tc.input_data or ""),
+                    input=tc.input_data or "",
                     capture_output=True,
                     text=True,
                     timeout=timeout_sec,
@@ -139,13 +151,18 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
                     verdict = "RTE"
                     err_out = (proc.stderr or "")[:500]
                 else:
-                    if out_file:
-                        if os.path.exists(out_file):
-                            with open(out_file, "r", encoding="utf-8", errors="replace") as f:
-                                actual_out = f.read()
-                        else:
-                            actual_out = proc.stdout or ""
-                    else:
+                    found_out_file = False
+                    for fname in out_names:
+                        fpath = os.path.join(run_dir, fname)
+                        if os.path.exists(fpath):
+                            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                                content = f.read()
+                            if content or not found_out_file:
+                                actual_out = content
+                                found_out_file = True
+                            if content:
+                                break
+                    if not found_out_file or (not actual_out and proc.stdout):
                         actual_out = proc.stdout or ""
 
                     if _normalize_output(actual_out) == _normalize_output(tc.expected_output):
@@ -165,6 +182,7 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
                 "index": idx + 1,
                 "verdict": verdict,
                 "time_ms": elapsed_ms,
+                "output": actual_out[:2000],
                 "stderr": err_out,
             })
 
