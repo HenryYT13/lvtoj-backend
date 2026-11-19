@@ -33,4 +33,7 @@ DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 RANKING_ENABLED = os.getenv("RANKING_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 JUDGE_SERVER_URL = os.getenv("JUDGE_SERVER_URL", "").strip().rstrip("/")
 JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "").strip()
+POCKETBASE_URL = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
+POCKETBASE_ADMIN_EMAIL = os.getenv("POCKETBASE_ADMIN_EMAIL", "").strip()
+POCKETBASE_ADMIN_PASSWORD = os.getenv("POCKETBASE_ADMIN_PASSWORD", "").strip()
 

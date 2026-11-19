@@ -4,7 +4,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy import text
 
 from .config import CORS_ORIGINS
-from .database import Base, engine
+from .database import Base, SessionLocal, engine
+from .pb_sync import attach_pb_listeners, sync_from_pocketbase
 from .routers import auth, comments, contests, exams, leaderboard, problems, submissions, users
 
 # Create new tables
@@ -70,6 +71,8 @@ with engine.connect() as conn:
             print(f"[migration warning] {tbl}: {e}")
 
 app = FastAPI(title="School OJ API", version="1.1.0")
+sync_from_pocketbase(SessionLocal)
+attach_pb_listeners(SessionLocal)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
