@@ -24,6 +24,8 @@ COLLECTION_SCHEMAS = [
             {"name": "is_banned", "type": "bool"},
             {"name": "locked_until", "type": "text"},
             {"name": "about_me", "type": "text"},
+            {"name": "google_sub", "type": "text"},
+            {"name": "google_email", "type": "text"},
             {"name": "created_at", "type": "text"},
         ],
     },

@@ -56,6 +56,10 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN display_name VARCHAR(64)"))
         if "pending_username" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN pending_username VARCHAR(32)"))
+        if "google_sub" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR(128)"))
+        if "google_email" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN google_email VARCHAR(255)"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

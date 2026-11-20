@@ -1,13 +1,18 @@
+import json
+import urllib.parse
+import urllib.request
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .. import config
 from ..auth import create_access_token, get_current_user, hash_password, verify_password
 from ..database import get_db
 from ..models import User
 from ..moderation_service import moderate_content
-from ..schemas import ChangePasswordRequest, RegisterResponse, Token, UserCreate, UserOut
+from ..schemas import ChangePasswordRequest, GoogleCredentialRequest, RegisterResponse, Token, UserCreate, UserOut
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -69,3 +74,71 @@ def change_password(
     user.password_hash = hash_password(body.new_password)
     db.commit()
     return {"status": "ok", "message": "Đổi mật khẩu thành công"}
+
+
+def _verify_google_id_token(credential: str) -> dict:
+    if not config.GOOGLE_CLIENT_ID:
+        raise HTTPException(501, "Tính năng liên kết Google chưa được cấu hình GOOGLE_CLIENT_ID trên máy chủ.")
+    url = "https://oauth2.googleapis.com/tokeninfo?" + urllib.parse.urlencode({"id_token": credential})
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        raise HTTPException(401, "Token Google không hợp lệ hoặc đã hết hạn")
+    if info.get("aud") != config.GOOGLE_CLIENT_ID:
+        raise HTTPException(401, "Google Client ID không khớp")
+    if str(info.get("email_verified")).lower() != "true" or not info.get("sub") or not info.get("email"):
+        raise HTTPException(401, "Tài khoản Google chưa xác minh email")
+    return info
+
+
+@router.get("/google/config")
+def google_config():
+    return {
+        "enabled": bool(config.GOOGLE_CLIENT_ID),
+        "client_id": config.GOOGLE_CLIENT_ID,
+    }
+
+
+@router.post("/google/link", response_model=UserOut)
+def link_google(
+    body: GoogleCredentialRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    info = _verify_google_id_token(body.credential)
+    sub = info["sub"]
+    email = info["email"]
+    existing = db.scalar(select(User).where(User.google_sub == sub, User.id != user.id))
+    if existing:
+        raise HTTPException(400, "Tài khoản Google này đã được liên kết với một tài khoản khác")
+    user.google_sub = sub
+    user.google_email = email
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@router.post("/google/unlink", response_model=UserOut)
+def unlink_google(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    user.google_sub = None
+    user.google_email = None
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+@router.post("/google/login", response_model=Token)
+def google_login(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
+    info = _verify_google_id_token(body.credential)
+    user = db.scalar(select(User).where(User.google_sub == info["sub"]))
+    if not user:
+        raise HTTPException(404, "Tài khoản Google này chưa được liên kết với tài khoản LVTOJ nào. Hãy đăng nhập bằng mật khẩu và liên kết trong Cài đặt.")
+    if user.role == "banned" or getattr(user, "is_banned", False):
+        raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
+    if not getattr(user, "is_approved", True):
+        raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
+    return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))

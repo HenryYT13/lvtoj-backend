@@ -31,6 +31,7 @@ class UserOut(ORM):
     is_banned: bool = False
     locked_until: Optional[datetime] = None
     about_me: str = ""
+    google_email: Optional[str] = None
     created_at: datetime
 
 
@@ -57,6 +58,10 @@ class UserProfileUpdate(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=6, max_length=128)
+
+
+class GoogleCredentialRequest(BaseModel):
+    credential: str = Field(min_length=10, max_length=8192)
 
 
 class UserTempLockRequest(BaseModel):

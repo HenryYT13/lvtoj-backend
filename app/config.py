@@ -36,4 +36,5 @@ JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "").strip()
 POCKETBASE_URL = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
 POCKETBASE_ADMIN_EMAIL = os.getenv("POCKETBASE_ADMIN_EMAIL", "").strip()
 POCKETBASE_ADMIN_PASSWORD = os.getenv("POCKETBASE_ADMIN_PASSWORD", "").strip()
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 

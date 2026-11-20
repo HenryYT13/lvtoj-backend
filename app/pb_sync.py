@@ -61,6 +61,8 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "is_banned": bool(obj.is_banned),
             "locked_until": _dt_str(getattr(obj, "locked_until", None)),
             "about_me": getattr(obj, "about_me", "") or "",
+            "google_sub": getattr(obj, "google_sub", None) or "",
+            "google_email": getattr(obj, "google_email", None) or "",
             "created_at": _dt_str(obj.created_at),
         }
     if isinstance(obj, Problem):
@@ -189,6 +191,8 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     is_banned=bool(r.get("is_banned", False)),
                     locked_until=_parse_dt(r.get("locked_until")),
                     about_me=r.get("about_me") or "",
+                    google_sub=r.get("google_sub") or None,
+                    google_email=r.get("google_email") or None,
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
                 ))
             for r in pb.list_all("lvtoj_problems"):
