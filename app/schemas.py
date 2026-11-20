@@ -145,7 +145,9 @@ class TestCaseOut(ORM, TestCaseBase):
 class ProblemBase(BaseModel):
     code: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
     title: str = Field(min_length=1, max_length=200)
+    title_en: Optional[str] = Field(default=None, max_length=200)
     statement_md: str = ""
+    statement_md_en: Optional[str] = None
     difficulty: Literal["easy", "medium", "hard"] = "easy"
     tags: str = ""
     category: str = "HSG THPT"
@@ -190,7 +192,9 @@ class ProblemCreate(ProblemBase):
 class ProblemUpdate(BaseModel):
     code: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]+$")
     title: Optional[str] = None
+    title_en: Optional[str] = None
     statement_md: Optional[str] = None
+    statement_md_en: Optional[str] = None
     difficulty: Optional[Literal["easy", "medium", "hard"]] = None
     tags: Optional[str] = None
     category: Optional[str] = None
@@ -230,6 +234,7 @@ class ProblemListItem(ORM):
     id: int
     code: str
     title: str
+    title_en: Optional[str] = None
     difficulty: str
     tags: str
     category: str = "HSG THPT"

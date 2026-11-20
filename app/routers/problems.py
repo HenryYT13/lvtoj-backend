@@ -18,7 +18,7 @@ from ..auth import (
 )
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, Submission, TestCase, User
-from ..pdf2md_service import convert_pdf_to_markdown_files
+from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
 from ..testgen_service import generate_tests_with_groq
 from ..schemas import (
     BulkProblemCreateRequest,
@@ -272,15 +272,30 @@ def get_random_problem(
     return {"id": random.choice(all_ids)}
 
 
+def _maybe_translate_en(db: Session, p: Problem, lang: Optional[str]):
+    if lang == "en" and p.statement_md and not getattr(p, "statement_md_en", None):
+        try:
+            t_en, s_en = translate_problem_to_english(p.title, p.statement_md)
+            if s_en and s_en != p.statement_md:
+                p.title_en = t_en
+                p.statement_md_en = s_en
+                db.commit()
+                db.refresh(p)
+        except Exception:
+            pass
+
+
 @router.get("/{pid}", response_model=ProblemOut)
 def get_problem(
     pid: str,
     contest_id: Optional[int] = None,
+    lang: Optional[str] = None,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
 ):
     p = _get(db, pid)
     _check_access(db, p, user, contest_id)
+    _maybe_translate_en(db, p, lang)
     return _to_out(p)
 
 
@@ -288,6 +303,7 @@ def get_problem(
 def get_problem_by_code(
     code: str,
     contest_id: Optional[int] = None,
+    lang: Optional[str] = None,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
 ):
@@ -295,6 +311,7 @@ def get_problem_by_code(
     if not p:
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, contest_id)
+    _maybe_translate_en(db, p, lang)
     return _to_out(p)
 
 

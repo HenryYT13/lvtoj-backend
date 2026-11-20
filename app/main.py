@@ -24,6 +24,10 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN is_public BOOLEAN DEFAULT 1"))
         if "allowed_role" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN allowed_role VARCHAR(64)"))
+        if "title_en" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN title_en VARCHAR(200)"))
+        if "statement_md_en" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN statement_md_en TEXT"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] problems: {e}")

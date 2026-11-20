@@ -1188,16 +1188,19 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
     {
       "code": "CAPSO",
       "title": "Cặp số đặc biệt",
+      "title_en": "Special Pairs",
       "io_filename": "CAPSO",
       "difficulty": "easy",
       "category": "Tuyển sinh 10 Chuyên",
       "year": 2025,
       "tags": "2025, Bắc Ninh, TS10",
       "points": 30.0,
-      "markdown": "### Bài 1: Cặp số đặc biệt\\n\\n..."
+      "markdown": "### Bài 1: Cặp số đặc biệt\\n\\n...",
+      "markdown_en": "### Problem 1: Special Pairs\\n\\n..."
     }
   ]
 }
+- BẮT BUỘC bổ sung `"title_en"` (tên bài bằng tiếng Anh) và `"markdown_en"` (bản dịch tiếng Anh chuẩn Competitive Programming của toàn bộ `"markdown"`, giữ nguyên 100% công thức LaTeX, bảng Ví dụ, tên file `.INP`/`.OUT` và các ràng buộc).
 - Các ký tự gạch chéo ngược LaTeX (như \\le, \\ge, \\dots, \\times) bên trong chuỗi JSON phải được escape bằng hai dấu gạch chéo ngược (\\\\) để chuỗi JSON luôn hợp lệ.
 """
 
@@ -1422,6 +1425,7 @@ def convert_pdf_to_markdown_files(
         saved_files.append({
             "code": code,
             "title": p.get("title", code),
+            "title_en": p.get("title_en") or None,
             "io_filename": io_name,
             "difficulty": p.get("difficulty", "easy"),
             "category": p.get("category", exam_info.get("category", "HSG THPT")),
@@ -1431,6 +1435,7 @@ def convert_pdf_to_markdown_files(
             "filename": filename,
             "filepath": filepath,
             "markdown": p["markdown"],
+            "markdown_en": p.get("markdown_en") or None,
         })
         print(f"-> Đã xuất: {filepath} ({len(p['markdown'])} ký tự)")
 
@@ -1438,3 +1443,70 @@ def convert_pdf_to_markdown_files(
         "exam_info": exam_info,
         "problems": saved_files,
     }
+
+
+def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, str]:
+    """Translate a Vietnamese CP problem title + statement_md to English using DeepSeek/Groq, preserving LaTeX and I/O."""
+    ds_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
+    groq_key = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
+    if not ds_key and not groq_key:
+        return title, statement_md
+
+    prompt = (
+        "Translate the following Vietnamese Competitive Programming problem title and Markdown statement into natural, concise English.\n"
+        "RULES:\n"
+        "1. Preserve ALL LaTeX/KaTeX math ($...$, $$...$$) exactly.\n"
+        "2. Preserve ALL Markdown tables, sample inputs/outputs, and file names (*.INP, *.OUT) exactly.\n"
+        "3. Translate section headings naturally (Yêu cầu -> Task/Problem, Dữ liệu vào -> Input, Kết quả -> Output, Ví dụ -> Example, Giải thích -> Explanation, Giới hạn -> Constraints).\n"
+        "4. Return ONLY valid JSON: {\"title_en\": \"...\", \"statement_md_en\": \"...\"}\n\n"
+        f"Title: {title}\n\nStatement:\n{statement_md}"
+    )
+
+    def _call(url: str, token: str, model: str) -> Optional[tuple[str, str]]:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 4096,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "Mozilla/5.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        content = raw["choices"][0]["message"]["content"]
+        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I)
+        parsed = json.loads(content)
+        t_en = str(parsed.get("title_en") or "").strip() or title
+        s_en = str(parsed.get("statement_md_en") or "").strip() or statement_md
+        return t_en, s_en
+
+    if ds_key:
+        for k in _get_rotated_keys(ds_key):
+            try:
+                ds_base = (os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1").rstrip("/")
+                ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
+                res = _call(f"{ds_base}/chat/completions", k, ds_model)
+                if res:
+                    return res
+            except Exception:
+                continue
+
+    if groq_key:
+        for k in _get_rotated_keys(groq_key):
+            try:
+                g_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
+                res = _call("https://api.groq.com/openai/v1/chat/completions", k, g_model)
+                if res:
+                    return res
+            except Exception:
+                continue
+
+    return title, statement_md

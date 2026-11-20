@@ -30,7 +30,9 @@ class Problem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
     title: Mapped[str] = mapped_column(String(200))
+    title_en: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, default=None)
     statement_md: Mapped[str] = mapped_column(Text, default="")
+    statement_md_en: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     difficulty: Mapped[str] = mapped_column(String(16), default="easy")  # easy | medium | hard
     tags: Mapped[str] = mapped_column(String(300), default="")  # comma separated
     category: Mapped[str] = mapped_column(String(64), default="HSG THPT")  # Đợt thi (HSG THPT, TS10, etc.)
