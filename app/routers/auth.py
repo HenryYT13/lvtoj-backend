@@ -12,7 +12,15 @@ from ..auth import create_access_token, get_current_user, hash_password, verify_
 from ..database import get_db
 from ..models import User
 from ..moderation_service import moderate_content
-from ..schemas import ChangePasswordRequest, GoogleCredentialRequest, RegisterResponse, Token, UserCreate, UserOut
+from ..schemas import (
+    ChangePasswordRequest,
+    GoogleCredentialRequest,
+    GoogleRegisterRequest,
+    RegisterResponse,
+    Token,
+    UserCreate,
+    UserOut,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -136,9 +144,56 @@ def google_login(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
     info = _verify_google_id_token(body.credential)
     user = db.scalar(select(User).where(User.google_sub == info["sub"]))
     if not user:
-        raise HTTPException(404, "Tài khoản Google này chưa được liên kết với tài khoản LVTOJ nào. Hãy đăng nhập bằng mật khẩu và liên kết trong Cài đặt.")
+        raise HTTPException(404, "Tài khoản Google này chưa được liên kết với tài khoản LVTOJ nào. Hãy đăng ký bằng Google hoặc đăng nhập bằng mật khẩu để liên kết.")
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
     return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
+
+
+@router.post("/google/verify")
+def google_verify(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
+    info = _verify_google_id_token(body.credential)
+    existing = db.scalar(select(User).where(User.google_sub == info["sub"]))
+    return {
+        "email": info["email"],
+        "name": info.get("name", ""),
+        "already_linked": bool(existing),
+    }
+
+
+@router.post("/google/register", response_model=RegisterResponse, status_code=201)
+def google_register(body: GoogleRegisterRequest, db: Session = Depends(get_db)):
+    if not body.accepted_privacy:
+        raise HTTPException(
+            400,
+            "Bạn phải chấp nhận điều khoản riêng tư và xác nhận đã được phụ huynh / người giám hộ cho phép.",
+        )
+    info = _verify_google_id_token(body.credential)
+    sub = info["sub"]
+    email = info["email"]
+    if db.scalar(select(User).where(User.google_sub == sub)):
+        raise HTTPException(400, "Tài khoản Google này đã được liên kết với một tài khoản khác.")
+    if db.scalar(select(User).where(User.username == body.username)):
+        raise HTTPException(400, "Tên đăng nhập đã được sử dụng")
+
+    user = User(
+        username=body.username,
+        display_name=(info.get("name") or "").strip()[:64] or None,
+        password_hash=hash_password(body.password),
+        role="student",
+        team_role="Khác",
+        is_approved=False,
+        is_banned=False,
+        google_sub=sub,
+        google_email=email,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return RegisterResponse(
+        pending=True,
+        message="Đăng ký bằng Google thành công! Tài khoản của bạn đang chờ Admin duyệt trước khi có thể đăng nhập.",
+        user=UserOut.model_validate(user),
+    )

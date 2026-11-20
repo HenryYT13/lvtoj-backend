@@ -64,6 +64,13 @@ class GoogleCredentialRequest(BaseModel):
     credential: str = Field(min_length=10, max_length=8192)
 
 
+class GoogleRegisterRequest(BaseModel):
+    credential: str = Field(min_length=10, max_length=8192)
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    password: str = Field(min_length=6, max_length=128)
+    accepted_privacy: bool = False
+
+
 class UserTempLockRequest(BaseModel):
     hours: float = Field(ge=0, le=8760)
 
