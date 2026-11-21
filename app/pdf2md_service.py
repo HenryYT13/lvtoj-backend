@@ -1306,7 +1306,7 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 ],
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
-                "max_tokens": 8192,
+                "max_tokens": 32768 if "gpt-oss" in model_name else 16384,
             }
             if "gpt-oss" in model_name:
                 payload["reasoning_effort"] = "low"
@@ -1446,7 +1446,7 @@ def convert_pdf_to_markdown_files(
 
 
 def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, str]:
-    """Translate a Vietnamese CP problem title + statement_md to English using DeepSeek/Groq, preserving LaTeX and I/O."""
+    """Translate a Vietnamese CP problem title + statement_md to English using Groq/DeepSeek, preserving LaTeX and I/O."""
     ds_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
     groq_key = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
     if not ds_key and not groq_key:
@@ -1457,56 +1457,89 @@ def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, st
         "RULES:\n"
         "1. Preserve ALL LaTeX/KaTeX math ($...$, $$...$$) exactly.\n"
         "2. Preserve ALL Markdown tables, sample inputs/outputs, and file names (*.INP, *.OUT) exactly.\n"
-        "3. Translate section headings naturally (Yêu cầu -> Task/Problem, Dữ liệu vào -> Input, Kết quả -> Output, Ví dụ -> Example, Giải thích -> Explanation, Giới hạn -> Constraints).\n"
+        "3. Translate section headings naturally (Yêu cầu -> Task, Dữ liệu vào -> Input, Kết quả -> Output, Ví dụ -> Example, Giải thích -> Explanation, Giới hạn -> Constraints).\n"
         "4. Return ONLY valid JSON: {\"title_en\": \"...\", \"statement_md_en\": \"...\"}\n\n"
         f"Title: {title}\n\nStatement:\n{statement_md}"
     )
 
-    def _call(url: str, token: str, model: str) -> Optional[tuple[str, str]]:
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-            "max_tokens": 4096,
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}",
-                "User-Agent": "Mozilla/5.0",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-        content = raw["choices"][0]["message"]["content"]
-        content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.I)
-        parsed = json.loads(content)
+    def _parse_tr(content: str) -> Optional[tuple[str, str]]:
+        cleaned = re.sub(r"<think>[\s\S]*?</think>", "", content or "", flags=re.I).strip()
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I).strip()
+        parsed = json.loads(cleaned)
         t_en = str(parsed.get("title_en") or "").strip() or title
         s_en = str(parsed.get("statement_md_en") or "").strip() or statement_md
         return t_en, s_en
 
+    if groq_key:
+        g_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
+        models = [m for m in dict.fromkeys([g_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]) if m]
+        for k in _get_rotated_keys(groq_key):
+            for model_name in models:
+                try:
+                    payload = {
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.1,
+                        "max_tokens": 8192,
+                    }
+                    if "gpt-oss" in model_name:
+                        payload["reasoning_effort"] = "low"
+                    req = urllib.request.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {k}",
+                            "User-Agent": "Mozilla/5.0",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
+                    content = raw["choices"][0]["message"].get("content") or ""
+                    res = _parse_tr(content)
+                    if res:
+                        return res
+                except Exception as e:
+                    print(f"[translate_en] Groq {model_name} failed: {e}")
+                    continue
+
     if ds_key:
+        ds_base = (os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1").rstrip("/")
+        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
         for k in _get_rotated_keys(ds_key):
             try:
-                ds_base = (os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1").rstrip("/")
-                ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-                res = _call(f"{ds_base}/chat/completions", k, ds_model)
+                payload = {
+                    "model": ds_model,
+                    "max_tokens": 8192,
+                    "thinking": {"type": "disabled"},
+                    "system": "Return ONLY valid JSON with keys title_en and statement_md_en.",
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                req = urllib.request.Request(
+                    f"{ds_base}/messages",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": k,
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    ds_data = json.loads(resp.read().decode("utf-8"))
+                content = ""
+                for item in ds_data.get("content", []):
+                    if item.get("type") == "text":
+                        content = item.get("text", "")
+                        break
+                res = _parse_tr(content)
                 if res:
                     return res
-            except Exception:
-                continue
-
-    if groq_key:
-        for k in _get_rotated_keys(groq_key):
-            try:
-                g_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
-                res = _call("https://api.groq.com/openai/v1/chat/completions", k, g_model)
-                if res:
-                    return res
-            except Exception:
+            except Exception as e:
+                print(f"[translate_en] DeepSeek failed: {e}")
                 continue
 
     return title, statement_md

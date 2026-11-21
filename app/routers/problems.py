@@ -336,6 +336,15 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
         raise HTTPException(400, "Problem code already exists")
     data = body.model_dump(exclude={"test_cases"})
     data["io_filename"] = _norm_io(data.get("io_filename"))
+    if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
+        try:
+            t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"])
+            if not data.get("title_en") and t_en:
+                data["title_en"] = t_en
+            if not data.get("statement_md_en") and s_en:
+                data["statement_md_en"] = s_en
+        except Exception:
+            pass
     p = Problem(**data)
     p.test_cases = [TestCase(**tc.model_dump()) for tc in body.test_cases]
     db.add(p)
@@ -443,6 +452,15 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
         p = db.scalar(select(Problem).where(Problem.code == item.code))
         data = item.model_dump(exclude={"test_cases"})
         data["io_filename"] = _norm_io(data.get("io_filename"))
+        if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
+            try:
+                t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"])
+                if not data.get("title_en") and t_en:
+                    data["title_en"] = t_en
+                if not data.get("statement_md_en") and s_en:
+                    data["statement_md_en"] = s_en
+            except Exception:
+                pass
 
         if not p:
             p = Problem(**data)
