@@ -1470,10 +1470,13 @@ def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, st
         s_en = str(parsed.get("statement_md_en") or "").strip() or statement_md
         return t_en, s_en
 
-    if groq_key:
+    groq_keys = [k.strip() for k in (groq_key or "").split(",") if k.strip()]
+    ds_keys = [k.strip() for k in (ds_key or "").split(",") if k.strip()]
+
+    if groq_keys:
         g_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
         models = [m for m in dict.fromkeys([g_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]) if m]
-        for k in _get_rotated_keys(groq_key):
+        for k in _get_rotated_keys(groq_keys):
             for model_name in models:
                 try:
                     payload = {
@@ -1505,10 +1508,10 @@ def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, st
                     print(f"[translate_en] Groq {model_name} failed: {e}")
                     continue
 
-    if ds_key:
+    if ds_keys:
         ds_base = (os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1").rstrip("/")
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        for k in _get_rotated_keys(ds_key):
+        for k in _get_rotated_keys(ds_keys):
             try:
                 payload = {
                     "model": ds_model,
