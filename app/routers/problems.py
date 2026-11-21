@@ -217,6 +217,7 @@ def list_problems(
                 id=p.id,
                 code=p.code,
                 title=p.title,
+                title_en=getattr(p, "title_en", None),
                 difficulty=p.difficulty,
                 tags=p.tags or "",
                 category=p.category or "HSG THPT",
