@@ -4,31 +4,8 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE", "PENDING"]
-Language = Literal[
-    "c",
-    "cpp_themis",
-    "cpp03",
-    "cpp11",
-    "cpp14",
-    "cpp17",
-    "cpp20",
-    "c11",
-    "go",
-    "java25",
-    "java8",
-    "kotlin",
-    "output_only",
-    "pascal",
-    "pascal_themis",
-    "pypy2",
-    "pypy3",
-    "python2",
-    "python3",
-    "rust",
-    "scratch",
-    "text",
-]
+Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
+Language = Literal["cpp17", "python3"]
 TeamRole = Literal["H/S đội tuyển LVT", "Khác"]
 
 

@@ -121,7 +121,7 @@ class Submission(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
     contest_id: Mapped[Optional[int]] = mapped_column(ForeignKey("contests.id", ondelete="SET NULL"), nullable=True, index=True)
-    language: Mapped[str] = mapped_column(String(32))
+    language: Mapped[str] = mapped_column(String(16))  # 'cpp17' | 'python3'
     source_code: Mapped[str] = mapped_column(Text)
     verdict: Mapped[str] = mapped_column(String(8))  # AC WA TLE RTE CE
     verdict_source: Mapped[str] = mapped_column(String(16), default="client")
