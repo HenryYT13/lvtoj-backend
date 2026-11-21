@@ -90,6 +90,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_no_cache_headers(request, call_next):
+    """Prevent shared network proxies or browsers from caching authenticated API responses."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
+        vary = response.headers.get("Vary", "")
+        if "Authorization" not in vary:
+            response.headers["Vary"] = f"{vary}, Authorization".strip(", ")
+    return response
+
 for r in (auth, problems, contests, exams, submissions, leaderboard, users, comments):
     app.include_router(r.router)
 
