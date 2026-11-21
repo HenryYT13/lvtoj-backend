@@ -14,6 +14,15 @@ app = FastAPI(title="LVTOJ Docker Judge Worker", version="1.0.0")
 JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "")
 
 
+CPP_STANDARDS = {
+    "cpp14": "-std=c++14",
+    "cpp17": "-std=c++17",
+    "cpp20": "-std=c++20",
+    "cpp26": "-std=c++26",
+}
+SUPPORTED_LANGUAGES = set(CPP_STANDARDS.keys()) | {"python3"}
+
+
 class TestCaseIn(BaseModel):
     id: Optional[int] = None
     input_data: str = ""
@@ -21,7 +30,7 @@ class TestCaseIn(BaseModel):
 
 
 class JudgeRequest(BaseModel):
-    language: str  # 'cpp17' | 'python3'
+    language: str  # 'cpp14' | 'cpp17' | 'cpp20' | 'cpp26' | 'python3'
     source_code: str
     time_limit_ms: int = 1000
     memory_limit_mb: int = 512
@@ -50,7 +59,7 @@ def _set_limits(mem_mb: int):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "worker": "docker-judge"}
+    return {"status": "ok", "worker": "docker-judge", "languages": sorted(SUPPORTED_LANGUAGES)}
 
 
 @app.post("/judge")
@@ -58,7 +67,7 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
     if JUDGE_API_TOKEN and x_judge_token != JUDGE_API_TOKEN:
         raise HTTPException(401, "Invalid judge token")
 
-    if body.language not in ("cpp17", "python3"):
+    if body.language not in SUPPORTED_LANGUAGES:
         raise HTTPException(400, f"Unsupported language: {body.language}")
 
     if not body.test_cases:
@@ -73,13 +82,13 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
 
     workdir = tempfile.mkdtemp(prefix="lvtoj_judge_")
     try:
-        if body.language == "cpp17":
+        if body.language in CPP_STANDARDS:
             src_path = os.path.join(workdir, "main.cpp")
             bin_path = os.path.join(workdir, "main")
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(body.source_code)
             comp = subprocess.run(
-                ["g++", "-O2", "-std=c++17", "-pipe", src_path, "-o", bin_path],
+                ["g++", "-O2", CPP_STANDARDS[body.language], "-pipe", src_path, "-o", bin_path],
                 cwd=workdir,
                 capture_output=True,
                 text=True,
