@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import List, Optional
@@ -8,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from .. import config
+from ..languages import LANGUAGE_MAP, get_languages_with_availability
 from ..auth import (
     get_current_user,
     get_dt_lvt_locked_problem_ids,
@@ -58,7 +60,78 @@ def _out(s: Submission, detail: bool = False):
     return SubmissionOut(**data)
 
 
-def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: Optional[List] = None) -> dict:
+def _normalize_output(s: str) -> List[str]:
+    lines = [line.rstrip() for line in (s or "").replace("\r\n", "\n").split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _judge_special_mode(
+    p: Problem,
+    language: str,
+    source_code: str,
+    test_cases: Optional[List] = None,
+    is_sample: bool = False,
+) -> Optional[dict]:
+    """Handle non-compiled special modes (output_only, text, scratch) uniformly."""
+    spec = LANGUAGE_MAP.get(language)
+    if not spec or spec.mode in ("compiled", "interpreted"):
+        return None
+
+    tcs = test_cases if test_cases is not None else (p.test_cases or [])
+    if spec.mode == "scratch":
+        raise HTTPException(
+            400,
+            "Scratch (.sb3) chưa hỗ trợ chấm tự động trong Docker sandbox.",
+        )
+    if spec.mode == "text":
+        if is_sample:
+            raise HTTPException(
+                400,
+                "Ngôn ngữ TEXT không thực thi được — hãy bấm Nộp bài để lưu bài làm dạng văn bản.",
+            )
+        return {
+            "verdict": "PENDING",
+            "execution_time_ms": 0,
+            "passed_tests": 0,
+            "total_tests": len(tcs),
+            "compile_output": "",
+            "test_results": [],
+        }
+    if spec.mode == "output_only":
+        sections = re.split(r"(?m)^===\s*TEST\s+\d+\s*===\s*$", source_code or "")
+        has_sections = len(sections) > 1
+        if has_sections and sections[0].strip() == "":
+            sections = sections[1:]
+        passed = 0
+        overall = "AC"
+        results = []
+        for idx, tc in enumerate(tcs):
+            exp = (tc.get("expected_output") if isinstance(tc, dict) else tc.expected_output) or ""
+            actual = sections[idx] if (has_sections and idx < len(sections)) else (source_code or "")
+            ok = _normalize_output(actual) == _normalize_output(exp)
+            v = "AC" if ok else "WA"
+            if ok:
+                passed += 1
+            elif overall == "AC":
+                overall = "WA"
+            results.append({"index": idx + 1, "verdict": v, "time_ms": 0, "output": actual[:2000], "stderr": ""})
+        return {
+            "verdict": overall,
+            "execution_time_ms": 0,
+            "passed_tests": passed,
+            "total_tests": len(tcs),
+            "compile_output": "",
+            "test_results": results,
+        }
+    return None
+
+
+def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: Optional[List] = None, is_sample: bool = False) -> dict:
+    special = _judge_special_mode(p, language, source_code, test_cases=test_cases, is_sample=is_sample)
+    if special is not None:
+        return special
     if not config.JUDGE_SERVER_URL:
         raise HTTPException(
             501,
@@ -103,6 +176,11 @@ def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: 
         raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
 
 
+@router.get("/languages")
+def list_supported_languages():
+    return {"languages": get_languages_with_availability()}
+
+
 @router.post("/sample")
 def run_sample_on_server(
     body: SubmissionJudgeCreate,
@@ -120,7 +198,7 @@ def run_sample_on_server(
     if not samples and (p.sample_input or p.sample_output):
         samples = [{"id": 0, "input_data": p.sample_input or "", "expected_output": p.sample_output or ""}]
 
-    res = _call_docker_judge(p, body.language, body.source_code, test_cases=samples)
+    res = _call_docker_judge(p, body.language, body.source_code, test_cases=samples, is_sample=True)
     enriched = []
     for idx, r in enumerate(res.get("test_results", [])):
         tc = samples[idx] if idx < len(samples) else None
@@ -193,9 +271,10 @@ def create_submission(
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, body.contest_id)
 
-    # Khi Docker Judge Server được bật, KHÔNG chấp nhận verdict tự báo từ client (chống fake AC qua curl)
-    if config.JUDGE_SERVER_URL:
-        res = _call_docker_judge(p, body.language, body.source_code)
+    # Special modes (output_only, text, scratch) are always handled server-side.
+    special = _judge_special_mode(p, body.language, body.source_code)
+    if special is not None or config.JUDGE_SERVER_URL:
+        res = special if special is not None else _call_docker_judge(p, body.language, body.source_code)
         s = Submission(
             user_id=user.id,
             problem_id=p.id,
