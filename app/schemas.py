@@ -33,6 +33,7 @@ class UserOut(ORM):
     about_me: str = ""
     avatar_url: Optional[str] = None
     pending_avatar_url: Optional[str] = None
+    must_change_password: bool = False
     google_email: Optional[str] = None
     created_at: datetime
 
@@ -62,7 +63,7 @@ class UserProfileUpdate(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=128)
+    current_password: Optional[str] = Field(default=None, max_length=128)
     new_password: str = Field(min_length=6, max_length=128)
 
 

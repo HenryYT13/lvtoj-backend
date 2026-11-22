@@ -22,6 +22,7 @@ class User(Base):
     about_me: Mapped[str] = mapped_column(Text, default="")
     avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     pending_avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
     google_sub: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True, default=None)
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

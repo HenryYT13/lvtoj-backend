@@ -60,6 +60,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url TEXT"))
         if "pending_avatar_url" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN pending_avatar_url TEXT"))
+        if "must_change_password" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN must_change_password BOOLEAN DEFAULT 0"))
         if "display_name" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN display_name VARCHAR(64)"))
         if "pending_username" not in cols:

@@ -277,9 +277,30 @@ def update_user(uid: int, body: UserUpdate, db: Session = Depends(get_db), admin
         u.about_me = body.about_me
     if body.password:
         u.password_hash = hash_password(body.password)
+        if u.id != admin.id:
+            u.must_change_password = True
     db.commit()
     db.refresh(u)
     return u
+
+
+@router.post("/{uid}/reset-password")
+def admin_reset_password(uid: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    import secrets
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
+    temp_pwd = "".join(secrets.choice(alphabet) for _ in range(32))
+    u.password_hash = hash_password(temp_pwd)
+    if u.id != admin.id:
+        u.must_change_password = True
+    db.commit()
+    return {
+        "username": u.username,
+        "temporary_password": temp_pwd,
+        "must_change_password": bool(u.must_change_password),
+    }
 
 
 @router.post("/{uid}/approve", response_model=UserOut)

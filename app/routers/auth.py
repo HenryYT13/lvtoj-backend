@@ -77,9 +77,11 @@ def change_password(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if not verify_password(body.current_password, user.password_hash):
-        raise HTTPException(400, "Mật khẩu hiện tại không chính xác")
+    if not getattr(user, "must_change_password", False):
+        if not body.current_password or not verify_password(body.current_password, user.password_hash):
+            raise HTTPException(400, "Mật khẩu hiện tại không chính xác")
     user.password_hash = hash_password(body.new_password)
+    user.must_change_password = False
     db.commit()
     return {"status": "ok", "message": "Đổi mật khẩu thành công"}
 

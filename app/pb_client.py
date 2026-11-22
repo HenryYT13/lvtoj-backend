@@ -26,6 +26,7 @@ COLLECTION_SCHEMAS = [
             {"name": "about_me", "type": "text"},
             {"name": "avatar_url", "type": "text"},
             {"name": "pending_avatar_url", "type": "text"},
+            {"name": "must_change_password", "type": "bool"},
             {"name": "google_sub", "type": "text"},
             {"name": "google_email", "type": "text"},
             {"name": "created_at", "type": "text"},
