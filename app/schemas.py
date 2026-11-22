@@ -105,6 +105,18 @@ class UserProfileOut(BaseModel):
     solved_problems: List[UserSolvedProblem] = []
 
 
+class UserPublicListItem(BaseModel):
+    id: int
+    username: str
+    display_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    role: str
+    team_role: str = "Khác"
+    solved_count: int = 0
+    total_submissions: int = 0
+    created_at: datetime
+
+
 class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"

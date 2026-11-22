@@ -22,12 +22,53 @@ from ..schemas import (
     UserOut,
     UserProfileOut,
     UserProfileUpdate,
+    UserPublicListItem,
     UserSolvedProblem,
     UserTempLockRequest,
     UserUpdate,
 )
 
 router = APIRouter(prefix="/api/users", tags=["users"])
+
+
+@router.get("/directory", response_model=List[UserPublicListItem])
+def list_public_users(db: Session = Depends(get_db)):
+    """Public directory of active, approved members (no sensitive PII)."""
+    users = db.scalars(
+        select(User)
+        .where(User.is_approved == True, User.is_banned == False, User.role != "banned")
+        .order_by(User.id.asc())
+    ).all()
+
+    solved_rows = db.execute(
+        select(Submission.user_id, func.count(func.distinct(Submission.problem_id)))
+        .where(Submission.verdict == "AC")
+        .group_by(Submission.user_id)
+    ).all()
+    solved_map = {uid: int(cnt) for uid, cnt in solved_rows}
+
+    total_rows = db.execute(
+        select(Submission.user_id, func.count(Submission.id))
+        .group_by(Submission.user_id)
+    ).all()
+    total_map = {uid: int(cnt) for uid, cnt in total_rows}
+
+    items = [
+        UserPublicListItem(
+            id=u.id,
+            username=u.username,
+            display_name=getattr(u, "display_name", None),
+            avatar_url=getattr(u, "avatar_url", None),
+            role=u.role,
+            team_role=getattr(u, "team_role", "Khác") or "Khác",
+            solved_count=solved_map.get(u.id, 0),
+            total_submissions=total_map.get(u.id, 0),
+            created_at=u.created_at,
+        )
+        for u in users
+    ]
+    items.sort(key=lambda x: (-x.solved_count, x.username.lower()))
+    return items
 
 
 @router.get("/profile/{username}", response_model=UserProfileOut)
