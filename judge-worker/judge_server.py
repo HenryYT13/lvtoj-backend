@@ -333,8 +333,30 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
 
         timer = threading.Timer(timeout_sec, _kill_proc)
         timer.start()
-        stdout_bytes = b""
-        stderr_bytes = b""
+        stdout_chunks = []
+        stderr_chunks = []
+
+        def _drain(stream, limit, sink):
+            if not stream:
+                return
+            try:
+                sink.append(stream.read(limit + 1))
+                # Drain remaining bytes so child never blocks on a full pipe
+                while stream.read(8192):
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, MAX_STDOUT_BYTES, stdout_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, MAX_STDERR_BYTES, stderr_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+
         memory_kb: Optional[int] = None
         exit_code: Optional[int] = None
         try:
@@ -352,14 +374,13 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
                 exit_code = os.WEXITSTATUS(raw_status)
             elif os.WIFSIGNALED(raw_status):
                 exit_code = -os.WTERMSIG(raw_status)
-            if proc.stdout:
-                stdout_bytes = proc.stdout.read(MAX_STDOUT_BYTES + 1)
-                proc.stdout.close()
-            if proc.stderr:
-                stderr_bytes = proc.stderr.read(MAX_STDERR_BYTES + 1)
-                proc.stderr.close()
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
         finally:
             timer.cancel()
+
+        stdout_bytes = stdout_chunks[0] if stdout_chunks else b""
+        stderr_bytes = stderr_chunks[0] if stderr_chunks else b""
 
         stdout_text, stdout_trunc = _truncate_text(stdout_bytes, MAX_STDOUT_BYTES)
         stderr_text, stderr_trunc = _truncate_text(stderr_bytes, MAX_STDERR_BYTES)
