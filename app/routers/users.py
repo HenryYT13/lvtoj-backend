@@ -70,6 +70,7 @@ def get_user_profile(
         team_role=getattr(u, "team_role", "Khác") or "Khác",
         about_me=getattr(u, "about_me", "") or "",
         avatar_url=getattr(u, "avatar_url", None),
+        pending_avatar_url=getattr(u, "pending_avatar_url", None) if can_see_pending else None,
         created_at=u.created_at,
         solved_count=len(solved_problems),
         total_submissions=total_subs,
@@ -100,13 +101,43 @@ def update_my_avatar(
     val = (body.avatar_url or "").strip()
     if not val:
         current.avatar_url = None
+        current.pending_avatar_url = None
     else:
         if not re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$", val, re.I):
             raise HTTPException(400, "Định dạng ảnh không hợp lệ (chỉ hỗ trợ PNG, JPEG, WEBP, GIF).")
-        current.avatar_url = val
+        if current.role == "admin":
+            current.avatar_url = val
+            current.pending_avatar_url = None
+        else:
+            current.pending_avatar_url = val
     db.commit()
     db.refresh(current)
     return current
+
+
+@router.post("/{uid}/approve-avatar", response_model=UserOut)
+def approve_avatar_change(uid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    if not getattr(u, "pending_avatar_url", None):
+        raise HTTPException(400, "Người dùng này không có ảnh đại diện chờ duyệt")
+    u.avatar_url = u.pending_avatar_url
+    u.pending_avatar_url = None
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+@router.post("/{uid}/reject-avatar", response_model=UserOut)
+def reject_avatar_change(uid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    u.pending_avatar_url = None
+    db.commit()
+    db.refresh(u)
+    return u
 
 
 @router.patch("/me/profile", response_model=UserOut)

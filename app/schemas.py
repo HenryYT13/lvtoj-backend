@@ -32,6 +32,7 @@ class UserOut(ORM):
     locked_until: Optional[datetime] = None
     about_me: str = ""
     avatar_url: Optional[str] = None
+    pending_avatar_url: Optional[str] = None
     google_email: Optional[str] = None
     created_at: datetime
 
@@ -96,6 +97,7 @@ class UserProfileOut(BaseModel):
     team_role: str = "Khác"
     about_me: str = ""
     avatar_url: Optional[str] = None
+    pending_avatar_url: Optional[str] = None
     created_at: datetime
     solved_count: int = 0
     total_submissions: int = 0
@@ -123,10 +125,13 @@ class CommentCreate(BaseModel):
 class CommentOut(ORM):
     id: int
     problem_id: int
+    problem_code: Optional[str] = None
+    problem_title: Optional[str] = None
     user_id: int
     username: str
     user_role: str
     content: str
+    is_approved: bool = True
     created_at: datetime
 
 

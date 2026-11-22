@@ -1,10 +1,10 @@
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..auth import get_current_user
+from ..auth import get_current_user, get_optional_user, require_admin
 from ..database import get_db
 from ..models import Comment, Problem, User
 from ..moderation_service import moderate_content
@@ -13,33 +13,40 @@ from ..schemas import CommentCreate, CommentOut
 router = APIRouter(tags=["comments"])
 
 
+def _to_comment_out(c: Comment) -> CommentOut:
+    return CommentOut(
+        id=c.id,
+        problem_id=c.problem_id,
+        problem_code=c.problem.code if c.problem else None,
+        problem_title=c.problem.title if c.problem else None,
+        user_id=c.user_id,
+        username=c.user.username if c.user else "Ẩn danh",
+        user_role=c.user.role if c.user else "student",
+        content=c.content,
+        is_approved=bool(getattr(c, "is_approved", True)),
+        created_at=c.created_at,
+    )
+
+
 @router.get("/api/problems/{problem_id}/comments", response_model=List[CommentOut])
-def list_problem_comments(problem_id: int, db: Session = Depends(get_db)):
-    """Fetch comments for a specific problem."""
+def list_problem_comments(
+    problem_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    """Fetch comments for a specific problem (approved comments + author's own pending comments; admins see all)."""
     prob = db.get(Problem, problem_id)
     if not prob:
         raise HTTPException(404, "Không tìm thấy bài tập")
 
-    comments = db.scalars(
-        select(Comment)
-        .where(Comment.problem_id == problem_id)
-        .order_by(Comment.created_at.desc())
-    ).all()
+    stmt = select(Comment).where(Comment.problem_id == problem_id)
+    if user is None:
+        stmt = stmt.where(Comment.is_approved == True)
+    elif user.role != "admin":
+        stmt = stmt.where(or_(Comment.is_approved == True, Comment.user_id == user.id))
 
-    result = []
-    for c in comments:
-        result.append(
-            CommentOut(
-                id=c.id,
-                problem_id=c.problem_id,
-                user_id=c.user_id,
-                username=c.user.username if c.user else "Ẩn danh",
-                user_role=c.user.role if c.user else "student",
-                content=c.content,
-                created_at=c.created_at,
-            )
-        )
-    return result
+    comments = db.scalars(stmt.order_by(Comment.created_at.desc())).all()
+    return [_to_comment_out(c) for c in comments]
 
 
 @router.post("/api/problems/{problem_id}/comments", response_model=CommentOut, status_code=201)
@@ -49,7 +56,7 @@ def create_problem_comment(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Post a comment on a problem. Moderated by local server filter; violating content returns HTTP 400 without auto-banning."""
+    """Post a comment on a problem. Moderated by local server filter; non-admin comments require Admin approval."""
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đã bị khóa (banned).")
 
@@ -69,20 +76,40 @@ def create_problem_comment(
         problem_id=problem_id,
         user_id=user.id,
         content=body.content.strip(),
+        is_approved=(user.role == "admin"),
     )
     db.add(comment)
     db.commit()
     db.refresh(comment)
 
-    return CommentOut(
-        id=comment.id,
-        problem_id=comment.problem_id,
-        user_id=comment.user_id,
-        username=user.username,
-        user_role=user.role,
-        content=comment.content,
-        created_at=comment.created_at,
-    )
+    return _to_comment_out(comment)
+
+
+@router.get("/api/comments/pending", response_model=List[CommentOut])
+def list_pending_comments(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """List all unapproved comments awaiting Admin review."""
+    comments = db.scalars(
+        select(Comment).where(Comment.is_approved == False).order_by(Comment.created_at.desc())
+    ).all()
+    return [_to_comment_out(c) for c in comments]
+
+
+@router.post("/api/comments/{comment_id}/approve", response_model=CommentOut)
+def approve_comment(
+    comment_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    comment = db.get(Comment, comment_id)
+    if not comment:
+        raise HTTPException(404, "Không tìm thấy bình luận")
+    comment.is_approved = True
+    db.commit()
+    db.refresh(comment)
+    return _to_comment_out(comment)
 
 
 @router.delete("/api/comments/{comment_id}", status_code=204)

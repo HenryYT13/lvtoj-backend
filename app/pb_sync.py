@@ -62,6 +62,7 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "locked_until": _dt_str(getattr(obj, "locked_until", None)),
             "about_me": getattr(obj, "about_me", "") or "",
             "avatar_url": getattr(obj, "avatar_url", None) or "",
+            "pending_avatar_url": getattr(obj, "pending_avatar_url", None) or "",
             "google_sub": getattr(obj, "google_sub", None) or "",
             "google_email": getattr(obj, "google_email", None) or "",
             "created_at": _dt_str(obj.created_at),
@@ -160,6 +161,7 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "problem_id": int(obj.problem_id),
             "user_id": int(obj.user_id),
             "content": obj.content,
+            "is_approved": bool(getattr(obj, "is_approved", True)),
             "created_at": _dt_str(obj.created_at),
         }
     return {}
@@ -195,6 +197,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     locked_until=_parse_dt(r.get("locked_until")),
                     about_me=r.get("about_me") or "",
                     avatar_url=r.get("avatar_url") or None,
+                    pending_avatar_url=r.get("pending_avatar_url") or None,
                     google_sub=r.get("google_sub") or None,
                     google_email=r.get("google_email") or None,
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
@@ -303,6 +306,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     problem_id=int(r["problem_id"]),
                     user_id=int(r["user_id"]),
                     content=r.get("content") or "",
+                    is_approved=bool(r.get("is_approved", True)),
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
                 ))
             db.commit()

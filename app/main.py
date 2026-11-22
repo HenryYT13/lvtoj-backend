@@ -58,6 +58,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN about_me TEXT DEFAULT ''"))
         if "avatar_url" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url TEXT"))
+        if "pending_avatar_url" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN pending_avatar_url TEXT"))
         if "display_name" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN display_name VARCHAR(64)"))
         if "pending_username" not in cols:
@@ -79,6 +81,15 @@ with engine.connect() as conn:
             conn.commit()
         except Exception as e:
             print(f"[migration warning] {tbl}: {e}")
+
+    # 5. Check comments columns
+    try:
+        cols = [row[1] for row in conn.execute(text("PRAGMA table_info(comments)")).fetchall()]
+        if "is_approved" not in cols:
+            conn.execute(text("ALTER TABLE comments ADD COLUMN is_approved BOOLEAN DEFAULT 1"))
+        conn.commit()
+    except Exception as e:
+        print(f"[migration warning] comments: {e}")
 
 app = FastAPI(title="School OJ API", version="1.1.0")
 sync_from_pocketbase(SessionLocal)
