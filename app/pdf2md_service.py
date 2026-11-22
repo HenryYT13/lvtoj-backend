@@ -1398,7 +1398,7 @@ def convert_pdf_to_markdown_files(
         print("Đang phân tích file Word (.docx) bằng AI...")
     else:
         print("Đang phân tích PDF bằng AI...")
-    extraction_res = extract_pdf_with_groq(pdf_path, key)
+    extraction_res = extract_pdf_with_groq(pdf_path, api_key or "")
     if isinstance(extraction_res, dict):
         exam_info = extraction_res.get("exam_info", {})
         problems = extraction_res.get("problems", [])
