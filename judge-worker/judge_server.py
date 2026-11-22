@@ -1,17 +1,21 @@
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-app = FastAPI(title="LVTOJ Docker Judge Worker", version="1.0.0")
+app = FastAPI(title="LVTOJ Docker Judge Worker", version="1.1.0")
 
 JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "")
+MAX_STDOUT_BYTES = 65536
+MAX_STDERR_BYTES = 16384
 
 
 CPP_STANDARDS = {
@@ -38,6 +42,45 @@ class JudgeRequest(BaseModel):
     test_cases: List[TestCaseIn]
 
 
+class PlaygroundRunRequest(BaseModel):
+    language: str
+    source_code: str
+    stdin: str = ""
+    time_limit_ms: int = Field(default=2000, ge=200, le=5000)
+    memory_limit_mb: int = Field(default=256, ge=64, le=512)
+
+
+_COMPILER_VERSIONS: Optional[Dict[str, str]] = None
+
+
+def _get_compiler_versions() -> Dict[str, str]:
+    global _COMPILER_VERSIONS
+    if _COMPILER_VERSIONS is not None:
+        return _COMPILER_VERSIONS
+    gxx_ver = "g++"
+    py_ver = "Python 3"
+    try:
+        r = subprocess.run(["g++", "--version"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            gxx_ver = r.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["python3", "--version"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            py_ver = r.stdout.strip().splitlines()[0]
+    except Exception:
+        pass
+    _COMPILER_VERSIONS = {
+        "cpp14": f"{gxx_ver} (-std=c++14)",
+        "cpp17": f"{gxx_ver} (-std=c++17)",
+        "cpp20": f"{gxx_ver} (-std=c++20)",
+        "cpp26": f"{gxx_ver} (-std=c++26)",
+        "python3": py_ver,
+    }
+    return _COMPILER_VERSIONS
+
+
 def _normalize_output(s: str) -> List[str]:
     lines = [line.rstrip() for line in (s or "").replace("\r\n", "\n").split("\n")]
     while lines and lines[-1] == "":
@@ -59,7 +102,12 @@ def _set_limits(mem_mb: int):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "worker": "docker-judge", "languages": sorted(SUPPORTED_LANGUAGES)}
+    return {
+        "status": "ok",
+        "worker": "docker-judge",
+        "languages": sorted(SUPPORTED_LANGUAGES),
+        "compiler_versions": _get_compiler_versions(),
+    }
 
 
 @app.post("/judge")
@@ -202,6 +250,148 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
             "total_tests": len(body.test_cases),
             "compile_output": "",
             "test_results": test_results,
+        }
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _truncate_text(raw: bytes, limit: int) -> tuple[str, bool]:
+    truncated = len(raw) > limit
+    text = raw[:limit].decode("utf-8", errors="replace")
+    return text, truncated
+
+
+@app.post("/run")
+def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = Header(default=None)):
+    """Execute arbitrary code with custom stdin inside the non-root Docker sandbox."""
+    if JUDGE_API_TOKEN and x_judge_token != JUDGE_API_TOKEN:
+        raise HTTPException(401, "Invalid judge token")
+
+    if body.language not in SUPPORTED_LANGUAGES:
+        raise HTTPException(400, f"Unsupported language: {body.language}")
+
+    versions = _get_compiler_versions()
+    compiler_version = versions.get(body.language, body.language)
+
+    workdir = tempfile.mkdtemp(prefix="lvtoj_play_")
+    try:
+        compile_output = ""
+        if body.language in CPP_STANDARDS:
+            src_path = os.path.join(workdir, "main.cpp")
+            bin_path = os.path.join(workdir, "main")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(body.source_code)
+            comp = subprocess.run(
+                ["g++", "-O2", CPP_STANDARDS[body.language], "-pipe", src_path, "-o", bin_path],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            compile_output = (comp.stderr or comp.stdout or "")[:MAX_STDERR_BYTES]
+            if comp.returncode != 0:
+                return {
+                    "status": "CE",
+                    "exit_code": comp.returncode,
+                    "stdout": "",
+                    "stderr": "",
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                    "compile_output": compile_output or "Compilation error",
+                    "execution_time_ms": 0,
+                    "memory_kb": None,
+                    "compiler_version": compiler_version,
+                }
+            cmd = [bin_path]
+            timeout_sec = max(0.2, body.time_limit_ms / 1000.0)
+        else:
+            src_path = os.path.join(workdir, "main.py")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(body.source_code)
+            cmd = ["python3", src_path]
+            timeout_sec = max(0.5, (body.time_limit_ms * 2.0) / 1000.0)
+
+        run_dir = tempfile.mkdtemp(dir=workdir)
+        t0 = time.perf_counter()
+        timed_out = False
+        proc = subprocess.Popen(
+            cmd,
+            cwd=run_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=lambda: _set_limits(body.memory_limit_mb),
+        )
+
+        def _kill_proc():
+            nonlocal timed_out
+            timed_out = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        timer = threading.Timer(timeout_sec, _kill_proc)
+        timer.start()
+        stdout_bytes = b""
+        stderr_bytes = b""
+        memory_kb: Optional[int] = None
+        exit_code: Optional[int] = None
+        try:
+            if proc.stdin:
+                try:
+                    proc.stdin.write((body.stdin or "").encode("utf-8"))
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+            _, raw_status, rusage = os.wait4(proc.pid, 0)
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            if rusage and getattr(rusage, "ru_maxrss", 0) > 0:
+                memory_kb = int(rusage.ru_maxrss)
+            if os.WIFEXITED(raw_status):
+                exit_code = os.WEXITSTATUS(raw_status)
+            elif os.WIFSIGNALED(raw_status):
+                exit_code = -os.WTERMSIG(raw_status)
+            if proc.stdout:
+                stdout_bytes = proc.stdout.read(MAX_STDOUT_BYTES + 1)
+                proc.stdout.close()
+            if proc.stderr:
+                stderr_bytes = proc.stderr.read(MAX_STDERR_BYTES + 1)
+                proc.stderr.close()
+        finally:
+            timer.cancel()
+
+        stdout_text, stdout_trunc = _truncate_text(stdout_bytes, MAX_STDOUT_BYTES)
+        stderr_text, stderr_trunc = _truncate_text(stderr_bytes, MAX_STDERR_BYTES)
+
+        if timed_out:
+            status = "TLE"
+            exit_code = None
+        elif exit_code != 0:
+            mem_limit_kb = body.memory_limit_mb * 1024
+            lower_err = stderr_text.lower()
+            if (
+                "std::bad_alloc" in lower_err
+                or "memoryerror" in lower_err
+                or (memory_kb is not None and memory_kb >= mem_limit_kb * 0.9)
+            ):
+                status = "MLE"
+            else:
+                status = "RE"
+        else:
+            status = "OK"
+
+        return {
+            "status": status,
+            "exit_code": exit_code,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "stdout_truncated": stdout_trunc,
+            "stderr_truncated": stderr_trunc,
+            "compile_output": compile_output,
+            "execution_time_ms": elapsed_ms,
+            "memory_kb": memory_kb,
+            "compiler_version": compiler_version,
         }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

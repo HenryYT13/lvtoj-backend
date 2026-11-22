@@ -6,7 +6,7 @@ from sqlalchemy import text
 from .config import CORS_ORIGINS
 from .database import Base, SessionLocal, engine
 from .pb_sync import attach_pb_listeners, sync_from_pocketbase
-from .routers import auth, comments, contests, exams, leaderboard, problems, submissions, users
+from .routers import auth, comments, contests, exams, leaderboard, playground, problems, submissions, users
 
 # Create new tables
 Base.metadata.create_all(bind=engine)
@@ -116,7 +116,7 @@ async def add_no_cache_headers(request, call_next):
             response.headers["Vary"] = f"{vary}, Authorization".strip(", ")
     return response
 
-for r in (auth, problems, contests, exams, submissions, leaderboard, users, comments):
+for r in (auth, problems, contests, exams, submissions, leaderboard, users, comments, playground):
     app.include_router(r.router)
 
 

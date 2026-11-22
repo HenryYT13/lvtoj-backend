@@ -542,3 +542,25 @@ class ExamListResponse(BaseModel):
     total_pages: int
 
 
+# ---- playground ----
+class PlaygroundRunRequest(BaseModel):
+    language: Language
+    source_code: str = Field(min_length=1, max_length=100000)
+    stdin: str = Field(default="", max_length=262144)
+    time_limit_ms: int = Field(default=2000, ge=200, le=5000)
+    memory_limit_mb: int = Field(default=256, ge=64, le=512)
+
+
+class PlaygroundRunOut(BaseModel):
+    status: Literal["OK", "CE", "RE", "TLE", "MLE"]
+    exit_code: Optional[int] = None
+    stdout: str = ""
+    stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    compile_output: str = ""
+    execution_time_ms: int = 0
+    memory_kb: Optional[int] = None
+    compiler_version: str = ""
+
+

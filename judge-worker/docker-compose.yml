@@ -8,7 +8,10 @@ services:
     environment:
       - JUDGE_API_TOKEN=${JUDGE_API_TOKEN:-change-this-judge-token}
     mem_limit: 1536m
+    cpus: "2.0"
     pids_limit: 128
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     tmpfs:
