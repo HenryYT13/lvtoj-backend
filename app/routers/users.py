@@ -18,6 +18,7 @@ from ..models import Problem, Submission, User
 from ..moderation_service import moderate_content
 from ..schemas import (
     UserAboutUpdate,
+    UserAvatarUpdate,
     UserOut,
     UserProfileOut,
     UserProfileUpdate,
@@ -68,6 +69,7 @@ def get_user_profile(
         role=u.role,
         team_role=getattr(u, "team_role", "Khác") or "Khác",
         about_me=getattr(u, "about_me", "") or "",
+        avatar_url=getattr(u, "avatar_url", None),
         created_at=u.created_at,
         solved_count=len(solved_problems),
         total_submissions=total_subs,
@@ -83,6 +85,25 @@ def update_my_about(
     current: User = Depends(get_current_user),
 ):
     current.about_me = body.about_me or ""
+    db.commit()
+    db.refresh(current)
+    return current
+
+
+@router.patch("/me/avatar", response_model=UserOut)
+def update_my_avatar(
+    body: UserAvatarUpdate,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    import re
+    val = (body.avatar_url or "").strip()
+    if not val:
+        current.avatar_url = None
+    else:
+        if not re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$", val, re.I):
+            raise HTTPException(400, "Định dạng ảnh không hợp lệ (chỉ hỗ trợ PNG, JPEG, WEBP, GIF).")
+        current.avatar_url = val
     db.commit()
     db.refresh(current)
     return current

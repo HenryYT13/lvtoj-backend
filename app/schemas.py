@@ -31,6 +31,7 @@ class UserOut(ORM):
     is_banned: bool = False
     locked_until: Optional[datetime] = None
     about_me: str = ""
+    avatar_url: Optional[str] = None
     google_email: Optional[str] = None
     created_at: datetime
 
@@ -48,6 +49,10 @@ class UserUpdate(BaseModel):
 
 class UserAboutUpdate(BaseModel):
     about_me: str = Field(default="", max_length=15000)
+
+
+class UserAvatarUpdate(BaseModel):
+    avatar_url: Optional[str] = Field(default=None, max_length=400000)
 
 
 class UserProfileUpdate(BaseModel):
@@ -90,6 +95,7 @@ class UserProfileOut(BaseModel):
     role: str
     team_role: str = "Khác"
     about_me: str = ""
+    avatar_url: Optional[str] = None
     created_at: datetime
     solved_count: int = 0
     total_submissions: int = 0

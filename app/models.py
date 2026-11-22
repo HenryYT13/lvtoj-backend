@@ -20,6 +20,7 @@ class User(Base):
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     about_me: Mapped[str] = mapped_column(Text, default="")
+    avatar_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     google_sub: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True, default=None)
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
