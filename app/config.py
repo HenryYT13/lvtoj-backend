@@ -37,4 +37,6 @@ POCKETBASE_URL = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
 POCKETBASE_ADMIN_EMAIL = os.getenv("POCKETBASE_ADMIN_EMAIL", "").strip()
 POCKETBASE_ADMIN_PASSWORD = os.getenv("POCKETBASE_ADMIN_PASSWORD", "").strip()
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+DISCORD_PING_USER_ID = os.getenv("DISCORD_PING_USER_ID", "").strip()
 

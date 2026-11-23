@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from .. import config
 from ..auth import create_access_token, get_current_user, hash_password, verify_password
 from ..database import get_db
+from ..discord_notify import format_user_label, notify_discord
 from ..models import User
 from ..moderation_service import moderate_content
 from ..schemas import (
@@ -47,6 +48,14 @@ def register(body: UserCreate, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
+    notify_discord(
+        "🆕 Đăng ký tài khoản mới",
+        color=0xF59E0B,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Trạng thái", "value": "Chờ Admin duyệt"},
+        ],
+    )
     return RegisterResponse(
         pending=True,
         message="Đăng ký thành công! Tài khoản của bạn đang chờ Admin duyệt trước khi có thể đăng nhập.",
@@ -63,6 +72,14 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt. Vui lòng thử lại sau khi được duyệt.")
+    notify_discord(
+        "🔐 Đăng nhập",
+        color=0x38BDF8,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Vai trò", "value": user.team_role or user.role},
+        ],
+    )
     return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
 
 
@@ -83,6 +100,11 @@ def change_password(
     user.password_hash = hash_password(body.new_password)
     user.must_change_password = False
     db.commit()
+    notify_discord(
+        "🔑 Đổi mật khẩu",
+        color=0x10B981,
+        fields=[{"name": "Người dùng", "value": format_user_label(user)}],
+    )
     return {"status": "ok", "message": "Đổi mật khẩu thành công"}
 
 
@@ -151,6 +173,14 @@ def google_login(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
+    notify_discord(
+        "🔐 Đăng nhập (Google)",
+        color=0x38BDF8,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Vai trò", "value": user.team_role or user.role},
+        ],
+    )
     return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
 
 
@@ -194,6 +224,14 @@ def google_register(body: GoogleRegisterRequest, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
+    notify_discord(
+        "🆕 Đăng ký tài khoản mới",
+        color=0xF59E0B,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Trạng thái", "value": "Chờ Admin duyệt"},
+        ],
+    )
     return RegisterResponse(
         pending=True,
         message="Đăng ký bằng Google thành công! Tài khoản của bạn đang chờ Admin duyệt trước khi có thể đăng nhập.",

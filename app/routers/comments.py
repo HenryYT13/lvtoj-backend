@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import get_current_user, get_optional_user, require_admin
 from ..database import get_db
+from ..discord_notify import format_user_label, notify_discord
 from ..models import Comment, Problem, User
 from ..moderation_service import moderate_content
 from ..schemas import CommentCreate, CommentOut
@@ -81,6 +82,16 @@ def create_problem_comment(
     db.add(comment)
     db.commit()
     db.refresh(comment)
+
+    notify_discord(
+        f"💬 Bình luận mới — [{prob.code}] {prob.title}",
+        description=comment.content[:1000],
+        color=0xA855F7,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Trạng thái", "value": "Đã duyệt (Admin)" if comment.is_approved else "Chờ Admin duyệt"},
+        ],
+    )
 
     return _to_comment_out(comment)
 

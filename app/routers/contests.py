@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 from .. import config
 from ..auth import get_current_user, get_optional_user, has_role_access, hash_password, require_admin, verify_password
 from ..database import get_db
+from ..discord_notify import format_user_label, notify_discord
 from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, User
 from ..schemas import (
     ContestCreate,
@@ -201,6 +202,11 @@ def unlock_contest(
     if not existing:
         db.add(ContestParticipant(contest_id=c.id, user_id=user.id))
         db.commit()
+        notify_discord(
+            f"🏆 Tham gia kỳ thi — {c.title}",
+            color=0x10B981,
+            fields=[{"name": "Người dùng", "value": format_user_label(user)}],
+        )
 
     return {"status": "ok", "message": "Đã tham gia kỳ thi thành công"}
 

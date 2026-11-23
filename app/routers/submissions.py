@@ -17,6 +17,7 @@ from ..auth import (
     require_not_temp_locked,
 )
 from ..database import get_db
+from ..discord_notify import format_user_label, notify_discord
 from ..models import Problem, Submission, User
 from ..schemas import (
     SubmissionCreate,
@@ -103,6 +104,29 @@ def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: 
         raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
 
 
+_VERDICT_COLORS = {
+    "AC": 0x10B981,
+    "WA": 0xEF4444,
+    "TLE": 0xF59E0B,
+    "MLE": 0xF97316,
+    "RTE": 0xEF4444,
+    "CE": 0xA855F7,
+}
+
+
+def _notify_submission(user: User, p: Problem, s: Submission) -> None:
+    notify_discord(
+        f"📝 Nộp bài — [{p.code}] {p.title}",
+        color=_VERDICT_COLORS.get(s.verdict, 0x38BDF8),
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Ngôn ngữ", "value": s.language},
+            {"name": "Kết quả", "value": f"**{s.verdict}** ({s.passed_tests}/{s.total_tests} test)"},
+            {"name": "Thời gian", "value": f"{s.execution_time_ms} ms"},
+        ],
+    )
+
+
 @router.post("/sample")
 def run_sample_on_server(
     body: SubmissionJudgeCreate,
@@ -134,6 +158,18 @@ def run_sample_on_server(
             "output": r.get("output", ""),
             "stderr": r.get("stderr", ""),
         })
+    notify_discord(
+        f"🧪 Chạy thử mẫu — [{p.code}] {p.title}",
+        color=0x10B981 if res.get("verdict") == "AC" else 0xF59E0B,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Ngôn ngữ", "value": body.language},
+            {
+                "name": "Kết quả mẫu",
+                "value": f"{res.get('verdict', 'AC')} ({int(res.get('passed_tests', 0))}/{int(res.get('total_tests', len(samples)))})",
+            },
+        ],
+    )
     return {
         "verdict": res.get("verdict", "AC"),
         "execution_time_ms": int(res.get("execution_time_ms", 0)),
@@ -173,6 +209,7 @@ def judge_and_create_submission(
     db.commit()
     db.refresh(s)
     s.user, s.problem = user, p
+    _notify_submission(user, p, s)
     out_dict = _out(s).model_dump()
     return SubmissionJudgeOut(
         **out_dict,
@@ -212,6 +249,7 @@ def create_submission(
         db.commit()
         db.refresh(s)
         s.user, s.problem = user, p
+        _notify_submission(user, p, s)
         return _out(s)
 
     if body.passed_tests > body.total_tests:
@@ -223,6 +261,7 @@ def create_submission(
     db.add(s)
     db.commit()
     s.user, s.problem = user, p
+    _notify_submission(user, p, s)
     return _out(s)
 
 

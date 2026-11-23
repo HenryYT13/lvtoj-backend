@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from .. import config
 from ..auth import get_current_user, require_not_temp_locked
+from ..discord_notify import format_user_label, notify_discord
 from ..models import User
 from ..schemas import PlaygroundRunOut, PlaygroundRunRequest
 
@@ -83,7 +84,18 @@ def run_playground_code(
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            result = json.loads(resp.read().decode("utf-8"))
+        notify_discord(
+            "💻 Chạy Code Playground",
+            color=0x06B6D4,
+            fields=[
+                {"name": "Người dùng", "value": format_user_label(user)},
+                {"name": "Ngôn ngữ", "value": body.language},
+                {"name": "Trạng thái", "value": str(result.get("verdict") or result.get("status") or "OK")},
+                {"name": "Thời gian", "value": f"{int(result.get('execution_time_ms', 0))} ms"},
+            ],
+        )
+        return result
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="ignore")
         raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
