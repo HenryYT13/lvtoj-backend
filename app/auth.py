@@ -24,9 +24,12 @@ def verify_password(p: str, h: str) -> bool:
     return pwd_context.verify(p, h)
 
 
-def create_access_token(user: User) -> str:
+def create_access_token(user: User, jti: Optional[str] = None) -> str:
     exp = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    return jwt.encode({"sub": str(user.id), "role": user.role, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
+    payload = {"sub": str(user.id), "role": user.role, "exp": exp}
+    if jti:
+        payload["jti"] = jti
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
 def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
@@ -37,7 +40,14 @@ def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session
         uid = int(payload.get("sub"))
     except (JWTError, TypeError, ValueError):
         return None
-    return db.get(User, uid)
+    user = db.get(User, uid)
+    if not user:
+        return None
+    active_tok = getattr(user, "active_session_token", None)
+    token_jti = payload.get("jti")
+    if active_tok and token_jti != active_tok:
+        return None
+    return user
 
 
 def get_current_user(user: Optional[User] = Depends(get_optional_user)) -> User:

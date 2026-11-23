@@ -247,6 +247,7 @@ class ProblemUpdate(BaseModel):
     subtask_config: Optional[str] = None
     editorial_md: Optional[str] = None
     ai_hint_enabled: Optional[bool] = None
+    test_case_subtasks: Optional[List[dict]] = None  # [{"id": int, "subtask": Optional[int]}]
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -439,6 +440,7 @@ class SubmissionOut(ORM):
     total_tests: int
     score: Optional[float] = None
     subtask_results: Optional[str] = None
+    is_shared: bool = False
     created_at: datetime
 
 

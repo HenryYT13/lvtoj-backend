@@ -18,7 +18,7 @@ from ..auth import (
     require_not_temp_locked,
 )
 from ..database import get_db
-from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, ProblemBookmark, ProblemNote, Submission, TestCase, User
+from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, ProblemBookmark, ProblemNote, ProblemRevision, Submission, TestCase, User
 from ..export_service import build_problems_docx, build_themis_zip
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
 from ..subtask_service import compute_subtask_assignments, get_problem_subtasks, parse_subtasks_from_statement
@@ -398,13 +398,35 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
 
 
 @router.put("/{pid}", response_model=ProblemOut)
-def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     p = _get(db, pid)
     data = body.model_dump(exclude_unset=True)
+    tc_subtasks = data.pop("test_case_subtasks", None)
+
+    # Save revision snapshot if title, statement_md, or subtask_config is changing
+    if any(k in data and data[k] != getattr(p, k) for k in ("title", "statement_md", "subtask_config")):
+        db.add(
+            ProblemRevision(
+                problem_id=p.id,
+                editor_id=admin.id,
+                title=p.title,
+                statement_md=p.statement_md or "",
+                subtask_config=p.subtask_config,
+                note="Lưu tự động trước khi cập nhật",
+            )
+        )
+
     if "io_filename" in data:
         data["io_filename"] = _norm_io(data["io_filename"])
     for k, v in data.items():
         setattr(p, k, v)
+
+    if isinstance(tc_subtasks, list):
+        sub_map = {int(item["id"]): item.get("subtask") for item in tc_subtasks if "id" in item}
+        for tc in p.test_cases:
+            if tc.id in sub_map:
+                tc.subtask = int(sub_map[tc.id]) if sub_map[tc.id] is not None else None
+
     db.commit()
     db.refresh(p)
     return _to_out(p)
@@ -751,6 +773,109 @@ def export_problem_themis(pid: str, db: Session = Depends(get_db), _: User = Dep
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{p.code}-themis.zip"'},
     )
+
+
+@router.get("/{pid}/revisions")
+def list_problem_revisions(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    rows = db.scalars(
+        select(ProblemRevision)
+        .where(ProblemRevision.problem_id == p.id)
+        .order_by(ProblemRevision.created_at.desc())
+        .limit(30)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "title": r.title,
+            "statement_md": r.statement_md,
+            "subtask_config": r.subtask_config,
+            "note": r.note,
+            "editor": r.editor.username if r.editor else "admin",
+            "created_at": r.created_at,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/{pid}/revisions/{rev_id}/restore", response_model=ProblemOut)
+def restore_problem_revision(
+    pid: str,
+    rev_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    p = _get(db, pid)
+    rev = db.get(ProblemRevision, rev_id)
+    if not rev or rev.problem_id != p.id:
+        raise HTTPException(404, "Không tìm thấy phiên bản này")
+    db.add(
+        ProblemRevision(
+            problem_id=p.id,
+            editor_id=admin.id,
+            title=p.title,
+            statement_md=p.statement_md or "",
+            subtask_config=p.subtask_config,
+            note=f"Lưu trước khi khôi phục phiên bản #{rev.id}",
+        )
+    )
+    p.title = rev.title
+    p.statement_md = rev.statement_md
+    p.subtask_config = rev.subtask_config
+    db.commit()
+    db.refresh(p)
+    return _to_out(p)
+
+
+@router.get("/{pid}/shared-solutions")
+def list_shared_solutions(
+    pid: str,
+    contest_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    p = _get(db, pid)
+    if contest_id is not None:
+        c = db.get(Contest, contest_id)
+        if c and c.start_time <= datetime.utcnow() <= c.end_time and user.role != "admin":
+            return []
+    if user.role != "admin":
+        has_ac = db.scalar(
+            select(Submission.id).where(
+                Submission.user_id == user.id,
+                Submission.problem_id == p.id,
+                Submission.verdict == "AC",
+            )
+        )
+        if not has_ac:
+            raise HTTPException(403, "Bạn cần đạt AC bài này trước khi xem code mẫu chia sẻ.")
+
+    rows = db.scalars(
+        select(Submission)
+        .where(
+            Submission.problem_id == p.id,
+            Submission.verdict == "AC",
+            Submission.is_shared == True,
+        )
+        .order_by(Submission.execution_time_ms.asc(), Submission.id.desc())
+        .limit(30)
+    ).all()
+    now = datetime.utcnow()
+    out = []
+    for s in rows:
+        if s.contest_id:
+            sc = db.get(Contest, s.contest_id)
+            if sc and sc.end_time >= now and user.role != "admin":
+                continue
+        out.append({
+            "id": s.id,
+            "username": s.user.username if s.user else "?",
+            "language": s.language,
+            "execution_time_ms": s.execution_time_ms,
+            "source_code": s.source_code,
+            "created_at": s.created_at,
+        })
+    return out
 
 
 

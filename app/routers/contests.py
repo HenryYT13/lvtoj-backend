@@ -185,6 +185,16 @@ def get_contest(
     c_role = getattr(c, "allowed_role", None)
     if c_role and not has_role_access(user, c_role):
         raise HTTPException(403, f"Kỳ thi này chỉ dành cho role '{c_role}'.")
+    if user and user.role != "admin" and _status(c.start_time, c.end_time) == "active":
+        locked_v = db.scalar(
+            select(ContestViolation.id).where(
+                ContestViolation.contest_id == c.id,
+                ContestViolation.user_id == user.id,
+                ContestViolation.is_unlocked == False,
+            )
+        )
+        if locked_v:
+            raise HTTPException(403, "Bạn đã bị khóa khỏi kỳ thi này do vi phạm quy chế. Vui lòng chờ Admin mở khóa.")
     return _to_detail(c, db, user)
 
 
@@ -199,6 +209,16 @@ def unlock_contest(
     c_role = getattr(c, "allowed_role", None)
     if c_role and not has_role_access(user, c_role):
         raise HTTPException(403, f"Kỳ thi này chỉ dành cho role '{c_role}'.")
+    if user.role != "admin" and _status(c.start_time, c.end_time) == "active":
+        locked_v = db.scalar(
+            select(ContestViolation.id).where(
+                ContestViolation.contest_id == c.id,
+                ContestViolation.user_id == user.id,
+                ContestViolation.is_unlocked == False,
+            )
+        )
+        if locked_v:
+            raise HTTPException(403, "Bạn đã bị khóa khỏi kỳ thi này do vi phạm quy chế. Vui lòng chờ Admin mở khóa.")
     if c.password_hash:
         if not verify_password(body.password, c.password_hash):
             raise HTTPException(400, "Mật khẩu không chính xác")
@@ -791,10 +811,50 @@ def list_contest_violations(
             "problem_id": v.problem_id,
             "submission_id": v.submission_id,
             "code_submitted": v.code_submitted,
+            "is_unlocked": bool(getattr(v, "is_unlocked", False)),
             "created_at": v.created_at,
         }
         for v in rows
     ]
+
+
+@router.post("/{cid}/violations/{vid}/unlock")
+def unlock_violator(
+    cid: int,
+    vid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    c = _get_contest(db, cid)
+    v = db.get(ContestViolation, vid)
+    if not v or v.contest_id != c.id:
+        raise HTTPException(404, "Không tìm thấy bản ghi vi phạm")
+    all_v = db.scalars(
+        select(ContestViolation).where(
+            ContestViolation.contest_id == c.id,
+            ContestViolation.user_id == v.user_id,
+        )
+    ).all()
+    for item in all_v:
+        item.is_unlocked = True
+    existing_pt = db.scalar(
+        select(ContestParticipant).where(
+            ContestParticipant.contest_id == c.id,
+            ContestParticipant.user_id == v.user_id,
+        )
+    )
+    if not existing_pt:
+        db.add(ContestParticipant(contest_id=c.id, user_id=v.user_id))
+    db.commit()
+    push_notification(
+        db,
+        v.user_id,
+        f"🔓 Đã mở khóa thi lại: {c.title}",
+        "Quản trị viên đã mở khóa cho phép bạn tiếp tục tham gia kỳ thi.",
+        kind="contest",
+        link=f"/contests/{c.id}",
+    )
+    return {"status": "ok"}
 
 
 @router.get("/{cid}/standings", response_model=Union[List[ContestStandingsRow], dict])

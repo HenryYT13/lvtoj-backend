@@ -26,6 +26,7 @@ class User(Base):
     google_sub: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True, default=None)
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
     public_favourites: Mapped[bool] = mapped_column(Boolean, default=False)
+    active_session_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -138,6 +139,7 @@ class Submission(Base):
     total_tests: Mapped[int] = mapped_column(Integer, default=0)
     score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
     subtask_results: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    is_shared: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     user: Mapped[User] = relationship()
@@ -226,6 +228,7 @@ class ContestViolation(Base):
     problem_id: Mapped[Optional[int]] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), nullable=True)
     submission_id: Mapped[Optional[int]] = mapped_column(ForeignKey("submissions.id", ondelete="SET NULL"), nullable=True)
     code_submitted: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_unlocked: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     contest: Mapped[Contest] = relationship()
@@ -315,5 +318,20 @@ class VirtualContestSession(Base):
     user: Mapped[User] = relationship()
 
     __table_args__ = (UniqueConstraint("contest_id", "user_id", name="uq_virtual_contest_user"),)
+
+
+class ProblemRevision(Base):
+    __tablename__ = "problem_revisions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    editor_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(200))
+    statement_md: Mapped[str] = mapped_column(Text, default="")
+    subtask_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    note: Mapped[str] = mapped_column(String(255), default="Chỉnh sửa đề bài")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    problem: Mapped[Problem] = relationship()
+    editor: Mapped[Optional[User]] = relationship()
 
 

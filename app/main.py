@@ -55,9 +55,20 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE submissions ADD COLUMN score FLOAT"))
         if "subtask_results" not in cols:
             conn.execute(text("ALTER TABLE submissions ADD COLUMN subtask_results TEXT"))
+        if "is_shared" not in cols:
+            conn.execute(text("ALTER TABLE submissions ADD COLUMN is_shared BOOLEAN DEFAULT 0"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] submissions: {e}")
+
+    # 2c. Check contest_violations columns
+    try:
+        cols = [row[1] for row in conn.execute(text("PRAGMA table_info(contest_violations)")).fetchall()]
+        if cols and "is_unlocked" not in cols:
+            conn.execute(text("ALTER TABLE contest_violations ADD COLUMN is_unlocked BOOLEAN DEFAULT 0"))
+            conn.commit()
+    except Exception as e:
+        print(f"[migration warning] contest_violations: {e}")
 
     # 2b. Check test_cases columns
     try:
@@ -97,6 +108,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN google_email VARCHAR(255)"))
         if "public_favourites" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN public_favourites BOOLEAN DEFAULT 0"))
+        if "active_session_token" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN active_session_token VARCHAR(64)"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

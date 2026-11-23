@@ -19,7 +19,7 @@ from ..auth import (
 )
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import Contest, Problem, Submission, User
+from ..models import Contest, ContestViolation, Problem, Submission, User
 from ..notify_service import push_notification
 from ..subtask_service import evaluate_subtasks
 from ..badge_service import evaluate_and_award_badges
@@ -58,6 +58,7 @@ def _out(s: Submission, detail: bool = False):
         total_tests=s.total_tests,
         score=getattr(s, "score", None),
         subtask_results=getattr(s, "subtask_results", None),
+        is_shared=bool(getattr(s, "is_shared", False)),
         created_at=s.created_at,
     )
     if detail:
@@ -446,3 +447,25 @@ def rejudge_submission(
         raise HTTPException(404, "Submission not found")
     _rejudge_submission_obj(db, s)
     return _out(s)
+
+
+@router.post("/{sid}/share")
+def toggle_share_submission(
+    sid: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    s = db.get(Submission, sid)
+    if not s:
+        raise HTTPException(404, "Submission not found")
+    if s.user_id != user.id and user.role != "admin":
+        raise HTTPException(403, "Chỉ tác giả hoặc Admin mới có thể chia sẻ bài nộp này.")
+    if s.verdict != "AC":
+        raise HTTPException(400, "Chỉ có thể chia sẻ bài nộp đạt AC.")
+    if s.contest_id:
+        c = db.get(Contest, s.contest_id)
+        if c and c.end_time >= datetime.utcnow() and user.role != "admin":
+            raise HTTPException(400, "Chỉ được chia sẻ code AC sau khi kỳ thi kết thúc.")
+    s.is_shared = not bool(getattr(s, "is_shared", False))
+    db.commit()
+    return {"is_shared": s.is_shared}

@@ -1,4 +1,5 @@
 import json
+import secrets
 import urllib.parse
 import urllib.request
 
@@ -73,7 +74,10 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt. Vui lòng thử lại sau khi được duyệt.")
-    return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
+    jti = secrets.token_hex(16)
+    user.active_session_token = jti
+    db.commit()
+    return Token(access_token=create_access_token(user, jti=jti), user=UserOut.model_validate(user))
 
 
 @router.get("/me", response_model=UserOut)
@@ -166,7 +170,10 @@ def google_login(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
-    return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
+    jti = secrets.token_hex(16)
+    user.active_session_token = jti
+    db.commit()
+    return Token(access_token=create_access_token(user, jti=jti), user=UserOut.model_validate(user))
 
 
 @router.post("/google/verify")
