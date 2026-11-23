@@ -9,6 +9,7 @@ from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
 from ..models import Comment, Problem, User
 from ..moderation_service import moderate_content
+from ..notify_service import push_notification
 from ..schemas import CommentCreate, CommentOut
 
 router = APIRouter(tags=["comments"])
@@ -121,6 +122,14 @@ def approve_comment(
     comment.is_approved = True
     db.commit()
     db.refresh(comment)
+    push_notification(
+        db,
+        comment.user_id,
+        "💬 Bình luận của bạn đã được duyệt",
+        f"Bình luận của bạn ở bài #{comment.problem_id} đã được hiển thị.",
+        kind="approval",
+        link=f"/problems/{comment.problem_id}",
+    )
     return _to_comment_out(comment)
 
 
@@ -138,6 +147,17 @@ def delete_comment(
     if comment.user_id != user.id and user.role != "admin":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Bạn không có quyền xóa bình luận này")
 
+    target_uid = comment.user_id
+    pid = comment.problem_id
     db.delete(comment)
     db.commit()
+    if user.role == "admin" and target_uid != user.id:
+        push_notification(
+            db,
+            target_uid,
+            "❌ Bình luận của bạn đã bị xóa",
+            f"Quản trị viên đã từ chối hoặc xóa bình luận của bạn ở bài #{pid}.",
+            kind="approval",
+            link=f"/problems/{pid}",
+        )
     return Response(status_code=204)

@@ -211,6 +211,34 @@ def unlock_contest(
     return {"status": "ok", "message": "Đã tham gia kỳ thi thành công"}
 
 
+@router.post("/{cid}/leave")
+def leave_contest(
+    cid: int,
+    reason: str = Query("Thoát toàn màn hình hoặc chuyển ứng dụng"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    c = _get_contest(db, cid)
+    existing = db.scalar(
+        select(ContestParticipant).where(
+            ContestParticipant.contest_id == c.id,
+            ContestParticipant.user_id == user.id,
+        )
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+    notify_discord(
+        f"🚨 Bị thoát khỏi kỳ thi — {c.title}",
+        color=0xEF4444,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Lý do", "value": reason[:200]},
+        ],
+    )
+    return {"status": "ok", "message": "Đã thoát khỏi kỳ thi"}
+
+
 @router.get("/{cid}/standings", response_model=Union[List[ContestStandingsRow], dict])
 def contest_standings(cid: int, db: Session = Depends(get_db)):
     if not config.RANKING_ENABLED:

@@ -13,6 +13,7 @@ from .. import config
 from ..database import get_db
 from ..discord_notify import verify_action_token
 from ..models import Comment, User
+from ..notify_service import push_notification
 
 router = APIRouter(prefix="/api/discord", tags=["discord"])
 
@@ -27,6 +28,14 @@ def _execute_moderation(db: Session, action: str, target_id: int) -> Tuple[bool,
             return True, f"Tài khoản `{u.username}` đã được duyệt từ trước."
         u.is_approved = True
         db.commit()
+        push_notification(
+            db,
+            u.id,
+            "🎉 Tài khoản đã được duyệt",
+            "Chào mừng bạn đến với LVTOJ! Tài khoản của bạn đã được kích hoạt.",
+            kind="approval",
+            link="/problems",
+        )
         return True, f"Đã duyệt tài khoản `{u.username}` thành công!"
 
     if action == "reject_user":
@@ -48,6 +57,14 @@ def _execute_moderation(db: Session, action: str, target_id: int) -> Tuple[bool,
             return True, f"Bình luận #{c.id} đã được duyệt từ trước."
         c.is_approved = True
         db.commit()
+        push_notification(
+            db,
+            c.user_id,
+            "💬 Bình luận của bạn đã được duyệt",
+            f"Bình luận của bạn ở bài #{c.problem_id} đã được hiển thị.",
+            kind="approval",
+            link=f"/problems/{c.problem_id}",
+        )
         return True, f"Đã duyệt bình luận #{c.id} thành công!"
 
     if action == "reject_comment":
@@ -55,8 +72,18 @@ def _execute_moderation(db: Session, action: str, target_id: int) -> Tuple[bool,
         if not c:
             return False, "Bình luận không tồn tại hoặc đã bị xóa trước đó."
         cid = c.id
+        uid = c.user_id
+        pid = c.problem_id
         db.delete(c)
         db.commit()
+        push_notification(
+            db,
+            uid,
+            "❌ Bình luận của bạn đã bị xóa",
+            f"Quản trị viên đã từ chối bình luận của bạn ở bài #{pid}.",
+            kind="approval",
+            link=f"/problems/{pid}",
+        )
         return True, f"Đã từ chối và xóa bình luận #{cid}."
 
     return False, "Hành động không hợp lệ."

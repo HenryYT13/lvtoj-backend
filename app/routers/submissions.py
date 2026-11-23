@@ -19,6 +19,7 @@ from ..auth import (
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
 from ..models import Problem, Submission, User
+from ..notify_service import push_notification
 from ..schemas import (
     SubmissionCreate,
     SubmissionDetail,
@@ -114,7 +115,16 @@ _VERDICT_COLORS = {
 }
 
 
-def _notify_submission(user: User, p: Problem, s: Submission) -> None:
+def _notify_submission(db: Session, user: User, p: Problem, s: Submission) -> None:
+    icon = "✅" if s.verdict == "AC" else "❌"
+    push_notification(
+        db,
+        user.id,
+        f"{icon} [{p.code}] {s.verdict} ({s.passed_tests}/{s.total_tests} test)",
+        f"Bài \"{p.title}\" ({s.language}) — {s.execution_time_ms} ms",
+        kind="submission",
+        link=f"/submissions/{s.id}",
+    )
     notify_discord(
         f"📝 Nộp bài — [{p.code}] {p.title}",
         color=_VERDICT_COLORS.get(s.verdict, 0x38BDF8),
@@ -209,7 +219,7 @@ def judge_and_create_submission(
     db.commit()
     db.refresh(s)
     s.user, s.problem = user, p
-    _notify_submission(user, p, s)
+    _notify_submission(db, user, p, s)
     out_dict = _out(s).model_dump()
     return SubmissionJudgeOut(
         **out_dict,
@@ -249,7 +259,7 @@ def create_submission(
         db.commit()
         db.refresh(s)
         s.user, s.problem = user, p
-        _notify_submission(user, p, s)
+        _notify_submission(db, user, p, s)
         return _out(s)
 
     if body.passed_tests > body.total_tests:
@@ -261,7 +271,7 @@ def create_submission(
     db.add(s)
     db.commit()
     s.user, s.problem = user, p
-    _notify_submission(user, p, s)
+    _notify_submission(db, user, p, s)
     return _out(s)
 
 

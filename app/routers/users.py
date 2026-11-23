@@ -13,6 +13,7 @@ from ..auth import (
     hash_password,
     require_admin,
 )
+from ..notify_service import push_notification
 from ..database import get_db
 from ..models import Problem, Submission, User
 from ..moderation_service import moderate_content
@@ -167,6 +168,7 @@ def approve_avatar_change(uid: int, db: Session = Depends(get_db), _: User = Dep
     u.pending_avatar_url = None
     db.commit()
     db.refresh(u)
+    push_notification(db, u.id, "🖼️ Ảnh đại diện đã được duyệt", "Ảnh đại diện mới của bạn đã được Admin phê duyệt.", kind="approval", link="/profile")
     return u
 
 
@@ -178,6 +180,7 @@ def reject_avatar_change(uid: int, db: Session = Depends(get_db), _: User = Depe
     u.pending_avatar_url = None
     db.commit()
     db.refresh(u)
+    push_notification(db, u.id, "❌ Ảnh đại diện bị từ chối", "Yêu cầu đổi ảnh đại diện của bạn không được Admin phê duyệt.", kind="approval", link="/profile")
     return u
 
 
@@ -225,6 +228,7 @@ def approve_username_change(uid: int, db: Session = Depends(get_db), _: User = D
     u.pending_username = None
     db.commit()
     db.refresh(u)
+    push_notification(db, u.id, "✅ Tên đăng nhập đã được duyệt", f"Tên đăng nhập mới của bạn là {u.username}.", kind="approval", link="/profile")
     return u
 
 
@@ -236,6 +240,7 @@ def reject_username_change(uid: int, db: Session = Depends(get_db), _: User = De
     u.pending_username = None
     db.commit()
     db.refresh(u)
+    push_notification(db, u.id, "❌ Yêu cầu đổi username bị từ chối", "Yêu cầu đổi tên đăng nhập của bạn không được Admin phê duyệt.", kind="approval", link="/profile")
     return u
 
 
@@ -311,6 +316,7 @@ def approve_user(uid: int, db: Session = Depends(get_db), _: User = Depends(requ
     u.is_approved = True
     db.commit()
     db.refresh(u)
+    push_notification(db, u.id, "🎉 Tài khoản đã được duyệt", "Chào mừng bạn đến với LVTOJ! Tài khoản của bạn đã được kích hoạt.", kind="approval", link="/problems")
     return u
 
 

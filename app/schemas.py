@@ -577,3 +577,28 @@ class PlaygroundRunOut(BaseModel):
     compiler_version: str = ""
 
 
+# ---- Notifications ----
+class NotificationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    kind: str
+    title: str
+    message: str
+    link: Optional[str] = None
+    is_read: bool
+    created_at: datetime
+
+
+class NotificationListOut(BaseModel):
+    items: List[NotificationOut]
+    unread_count: int
+
+
+class NotificationBroadcastRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    message: str = Field(default="", max_length=2000)
+    link: Optional[str] = Field(default=None, max_length=255)
+    target_role: Optional[str] = None  # None = all approved users, or specific team_role/role
+    target_user_id: Optional[int] = None
+
+
