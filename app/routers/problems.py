@@ -333,8 +333,6 @@ def judge_tests(
 # ---------- admin ----------
 @router.post("", response_model=ProblemOut, status_code=201)
 def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    if db.scalar(select(Problem).where(Problem.code == body.code)):
-        raise HTTPException(400, "Problem code already exists")
     data = body.model_dump(exclude={"test_cases"})
     data["io_filename"] = _norm_io(data.get("io_filename"))
     if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
@@ -358,8 +356,6 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
 def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     p = _get(db, pid)
     data = body.model_dump(exclude_unset=True)
-    if "code" in data and data["code"] != p.code and db.scalar(select(Problem).where(Problem.code == data["code"])):
-        raise HTTPException(400, "Problem code already exists")
     if "io_filename" in data:
         data["io_filename"] = _norm_io(data["io_filename"])
     for k, v in data.items():
@@ -462,16 +458,7 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
             except Exception:
                 pass
 
-        # Never overwrite an existing problem on duplicate code; auto-suffix (_2, _3, ...)
-        base_code = data["code"]
-        candidate = base_code
-        suffix = 2
-        while db.scalar(select(Problem).where(Problem.code == candidate)):
-            suffix_str = f"_{suffix}"
-            candidate = f"{base_code[:32 - len(suffix_str)]}{suffix_str}"
-            suffix += 1
-        data["code"] = candidate
-
+        # Always create a new problem with a new ID without overwriting existing problems
         p = Problem(**data)
         db.add(p)
         db.flush()

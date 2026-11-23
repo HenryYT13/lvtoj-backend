@@ -28,6 +28,12 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN title_en VARCHAR(200)"))
         if "statement_md_en" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN statement_md_en TEXT"))
+        # Allow duplicate problem codes distinguished by id
+        idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
+        for idx_row in idxs:
+            if idx_row[1] == "ix_problems_code" and idx_row[2] == 1:
+                conn.execute(text("DROP INDEX IF EXISTS ix_problems_code"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_problems_code ON problems (code)"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] problems: {e}")

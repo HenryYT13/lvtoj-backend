@@ -31,7 +31,7 @@ class User(Base):
 class Problem(Base):
     __tablename__ = "problems"
     id: Mapped[int] = mapped_column(primary_key=True)
-    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(32), index=True)
     title: Mapped[str] = mapped_column(String(200))
     title_en: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, default=None)
     statement_md: Mapped[str] = mapped_column(Text, default="")
@@ -73,7 +73,7 @@ class TestCase(Base):
 class Contest(Base):
     __tablename__ = "contests"
     id: Mapped[int] = mapped_column(primary_key=True)
-    code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(32), index=True)
     title: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
     start_time: Mapped[datetime] = mapped_column(DateTime, index=True)
