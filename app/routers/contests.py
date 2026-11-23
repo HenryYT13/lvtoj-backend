@@ -9,7 +9,18 @@ from .. import config
 from ..auth import get_current_user, get_optional_user, has_role_access, hash_password, require_admin, verify_password
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import Contest, ContestParticipant, ContestProblem, ContestViolation, Problem, Submission, User
+from ..models import (
+    Contest,
+    ContestClarification,
+    ContestParticipant,
+    ContestProblem,
+    ContestViolation,
+    Problem,
+    Submission,
+    User,
+    VirtualContestSession,
+)
+from ..notify_service import push_notification
 from ..schemas import (
     ContestCreate,
     ContestDetail,
@@ -323,6 +334,239 @@ def rejudge_contest(
     if sub_ids:
         start_rejudge_batch(sub_ids)
     return {"status": "started", "total": len(sub_ids)}
+
+
+@router.get("/{cid}/clarifications")
+def list_clarifications(
+    cid: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user),
+):
+    c = _get_contest(db, cid)
+    stmt = (
+        select(ContestClarification)
+        .options(joinedload(ContestClarification.user), joinedload(ContestClarification.problem))
+        .where(ContestClarification.contest_id == c.id)
+    )
+    if not user:
+        stmt = stmt.where(ContestClarification.is_public == True)
+    elif user.role != "admin":
+        stmt = stmt.where(or_(ContestClarification.is_public == True, ContestClarification.user_id == user.id))
+
+    rows = db.scalars(stmt.order_by(ContestClarification.created_at.desc())).all()
+    return [
+        {
+            "id": r.id,
+            "problem_id": r.problem_id,
+            "problem_code": r.problem.code if r.problem else None,
+            "user_id": r.user_id,
+            "username": r.user.username if r.user else "?",
+            "question": r.question,
+            "answer": r.answer,
+            "is_public": r.is_public,
+            "created_at": r.created_at,
+            "answered_at": r.answered_at,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/{cid}/clarifications", status_code=201)
+def create_clarification(
+    cid: int,
+    body: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    c = _get_contest(db, cid)
+    question = str((body or {}).get("question") or "").strip()
+    if not question:
+        raise HTTPException(400, "Nội dung câu hỏi không được để trống")
+    pid = (body or {}).get("problem_id")
+    clar = ContestClarification(
+        contest_id=c.id,
+        problem_id=int(pid) if pid else None,
+        user_id=user.id,
+        question=question[:2000],
+        is_public=False,
+    )
+    db.add(clar)
+    db.commit()
+    db.refresh(clar)
+    notify_discord(
+        f"❓ Câu hỏi làm rõ đề — {c.title}",
+        description=question[:1000],
+        color=0xF59E0B,
+        fields=[{"name": "Thí sinh", "value": format_user_label(user)}],
+    )
+    return {"id": clar.id, "status": "ok"}
+
+
+@router.post("/{cid}/clarifications/{clar_id}/answer")
+def answer_clarification(
+    cid: int,
+    clar_id: int,
+    body: dict,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    c = _get_contest(db, cid)
+    clar = db.get(ContestClarification, clar_id)
+    if not clar or clar.contest_id != c.id:
+        raise HTTPException(404, "Không tìm thấy câu hỏi")
+    answer = str((body or {}).get("answer") or "").strip()
+    if not answer:
+        raise HTTPException(400, "Nội dung trả lời không được để trống")
+    clar.answer = answer[:2000]
+    clar.is_public = bool((body or {}).get("is_public", clar.is_public))
+    clar.answered_at = datetime.utcnow()
+    db.commit()
+    push_notification(
+        db,
+        clar.user_id,
+        f"❓ Ban tổ chức đã trả lời câu hỏi ({c.title})",
+        answer[:200],
+        kind="contest",
+        link=f"/contests/{c.id}?tab=clarifications",
+    )
+    return {"status": "ok"}
+
+
+@router.post("/{cid}/announcements", status_code=201)
+def create_announcement(
+    cid: int,
+    body: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+):
+    c = _get_contest(db, cid)
+    msg = str((body or {}).get("message") or "").strip()
+    if not msg:
+        raise HTTPException(400, "Nội dung thông báo không được để trống")
+    pid = (body or {}).get("problem_id")
+    clar = ContestClarification(
+        contest_id=c.id,
+        problem_id=int(pid) if pid else None,
+        user_id=user.id,
+        question="📢 Thông báo từ Ban tổ chức",
+        answer=msg[:2000],
+        is_public=True,
+        answered_at=datetime.utcnow(),
+    )
+    db.add(clar)
+    db.commit()
+    # Notify all participants
+    pts = db.scalars(select(ContestParticipant.user_id).where(ContestParticipant.contest_id == c.id)).all()
+    for uid in pts:
+        push_notification(
+            db,
+            uid,
+            f"📢 Thông báo kỳ thi: {c.title}",
+            msg[:200],
+            kind="contest",
+            link=f"/contests/{c.id}?tab=clarifications",
+        )
+    return {"status": "ok"}
+
+
+@router.get("/{cid}/virtual")
+def get_virtual_status(
+    cid: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    c = _get_contest(db, cid)
+    sess = db.scalar(
+        select(VirtualContestSession).where(
+            VirtualContestSession.contest_id == c.id,
+            VirtualContestSession.user_id == user.id,
+        )
+    )
+    if not sess:
+        return {"active": False, "session": None}
+    now = datetime.utcnow()
+    is_active = sess.started_at <= now <= sess.ends_at
+    # Compute virtual user's score during [started_at, ends_at]
+    subs = db.scalars(
+        select(Submission)
+        .options(joinedload(Submission.problem))
+        .where(
+            Submission.contest_id == c.id,
+            Submission.user_id == user.id,
+            Submission.created_at >= sess.started_at,
+            Submission.created_at <= sess.ends_at,
+        )
+    ).all()
+    prob_best = {}
+    cp_points = {cp.problem_id: float(cp.points) for cp in c.problems}
+    for s in subs:
+        max_pts = cp_points.get(s.problem_id, 100.0)
+        if getattr(s, "score", None) is not None:
+            prob_max = float(getattr(s.problem, "points", 100.0) or 100.0)
+            pts = (float(s.score) / prob_max) * max_pts if prob_max > 0 else 0.0
+        else:
+            pts = (s.passed_tests / s.total_tests) * max_pts if s.total_tests > 0 else 0.0
+        prob_best[s.problem_id] = max(prob_best.get(s.problem_id, 0.0), round(pts, 1))
+    return {
+        "active": is_active,
+        "session": {
+            "id": sess.id,
+            "started_at": sess.started_at,
+            "ends_at": sess.ends_at,
+            "virtual_score": round(sum(prob_best.values()), 1),
+        },
+    }
+
+
+@router.post("/{cid}/virtual/start")
+def start_virtual_contest(
+    cid: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    c = _get_contest(db, cid)
+    if _status(c.start_time, c.end_time) != "ended":
+        raise HTTPException(400, "Chỉ có thể thi thử (Virtual Contest) sau khi kỳ thi đã kết thúc.")
+    duration = c.end_time - c.start_time
+    now = datetime.utcnow()
+    sess = db.scalar(
+        select(VirtualContestSession).where(
+            VirtualContestSession.contest_id == c.id,
+            VirtualContestSession.user_id == user.id,
+        )
+    )
+    if sess:
+        sess.started_at = now
+        sess.ends_at = now + duration
+    else:
+        sess = VirtualContestSession(
+            contest_id=c.id,
+            user_id=user.id,
+            started_at=now,
+            ends_at=now + duration,
+        )
+        db.add(sess)
+    db.commit()
+    db.refresh(sess)
+    return {"active": True, "started_at": sess.started_at, "ends_at": sess.ends_at}
+
+
+@router.post("/{cid}/virtual/stop")
+def stop_virtual_contest(
+    cid: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    sess = db.scalar(
+        select(VirtualContestSession).where(
+            VirtualContestSession.contest_id == cid,
+            VirtualContestSession.user_id == user.id,
+        )
+    )
+    if sess:
+        sess.ends_at = datetime.utcnow()
+        db.commit()
+    return {"active": False}
 
 
 @router.get("/{cid}/export")

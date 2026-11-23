@@ -25,6 +25,7 @@ class User(Base):
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
     google_sub: Mapped[Optional[str]] = mapped_column(String(128), unique=True, nullable=True, default=None)
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
+    public_favourites: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -50,6 +51,7 @@ class Problem(Base):
     sample_output: Mapped[str] = mapped_column(Text, default="")
     subtask_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     editorial_md: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    ai_hint_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -240,5 +242,78 @@ class PushSubscription(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     user: Mapped[User] = relationship()
+
+
+class ProblemBookmark(Base):
+    __tablename__ = "problem_bookmarks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    user: Mapped[User] = relationship()
+    problem: Mapped[Problem] = relationship()
+
+    __table_args__ = (UniqueConstraint("user_id", "problem_id", name="uq_user_problem_bookmark"),)
+
+
+class ProblemNote(Base):
+    __tablename__ = "problem_notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    user: Mapped[User] = relationship()
+    problem: Mapped[Problem] = relationship()
+
+    __table_args__ = (UniqueConstraint("user_id", "problem_id", name="uq_user_problem_note"),)
+
+
+class UserBadge(Base):
+    __tablename__ = "user_badges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    badge_key: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(String(255), default="")
+    icon: Mapped[str] = mapped_column(String(16), default="🏅")
+    awarded_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    user: Mapped[User] = relationship()
+
+    __table_args__ = (UniqueConstraint("user_id", "badge_key", name="uq_user_badge"),)
+
+
+class ContestClarification(Base):
+    __tablename__ = "contest_clarifications"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("contests.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[Optional[int]] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), nullable=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    question: Mapped[str] = mapped_column(Text)
+    answer: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    is_public: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    answered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+
+    contest: Mapped[Contest] = relationship()
+    user: Mapped[User] = relationship()
+    problem: Mapped[Optional[Problem]] = relationship()
+
+
+class VirtualContestSession(Base):
+    __tablename__ = "virtual_contest_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("contests.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    ends_at: Mapped[datetime] = mapped_column(DateTime)
+
+    contest: Mapped[Contest] = relationship()
+    user: Mapped[User] = relationship()
+
+    __table_args__ = (UniqueConstraint("contest_id", "user_id", name="uq_virtual_contest_user"),)
 
 

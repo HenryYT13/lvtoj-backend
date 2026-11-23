@@ -14,8 +14,9 @@ from ..auth import (
     require_admin,
 )
 from ..notify_service import push_notification
+from ..badge_service import award_badge, evaluate_and_award_badges
 from ..database import get_db
-from ..models import Problem, Submission, User
+from ..models import Problem, ProblemBookmark, Submission, User, UserBadge
 from ..moderation_service import moderate_content
 from ..schemas import (
     UserAboutUpdate,
@@ -178,6 +179,39 @@ def get_user_profile(
         activity_heatmap.append(entry)
 
     can_see_pending = viewer is not None and (viewer.id == u.id or viewer.role == "admin")
+    try:
+        evaluate_and_award_badges(db, u.id, streak_days=current_streak)
+    except Exception:
+        pass
+
+    user_badges = db.scalars(
+        select(UserBadge).where(UserBadge.user_id == u.id).order_by(UserBadge.awarded_at.desc())
+    ).all()
+    badges_out = [
+        {
+            "key": b.badge_key,
+            "icon": b.icon,
+            "title": b.title,
+            "description": b.description,
+            "awarded_at": b.awarded_at.isoformat() if b.awarded_at else None,
+        }
+        for b in user_badges
+    ]
+
+    is_pub_fav = bool(getattr(u, "public_favourites", False))
+    fav_problems: List[UserSolvedProblem] = []
+    if is_pub_fav or (viewer is not None and viewer.id == u.id):
+        fav_rows = db.scalars(
+            select(Problem)
+            .join(ProblemBookmark, ProblemBookmark.problem_id == Problem.id)
+            .where(ProblemBookmark.user_id == u.id)
+            .order_by(Problem.code)
+        ).all()
+        fav_problems = [
+            UserSolvedProblem(id=p.id, code=p.code, title=p.title, difficulty=p.difficulty)
+            for p in fav_rows
+        ]
+
     return UserProfileOut(
         id=u.id,
         username=u.username,
@@ -198,6 +232,9 @@ def get_user_profile(
         current_streak=current_streak,
         longest_streak=longest_streak,
         activity_heatmap=activity_heatmap,
+        public_favourites=is_pub_fav,
+        favourite_problems=fav_problems,
+        badges=badges_out,
     )
 
 
@@ -274,6 +311,9 @@ def update_my_profile(
         dn = body.display_name.strip()
         current.display_name = dn or None
 
+    if body.public_favourites is not None:
+        current.public_favourites = bool(body.public_favourites)
+
     if body.new_username is not None:
         new_u = body.new_username.strip()
         if new_u != current.username:
@@ -322,6 +362,26 @@ def reject_username_change(uid: int, db: Session = Depends(get_db), _: User = De
     db.refresh(u)
     push_notification(db, u.id, "❌ Yêu cầu đổi username bị từ chối", "Yêu cầu đổi tên đăng nhập của bạn không được Admin phê duyệt.", kind="approval", link="/profile")
     return u
+
+
+@router.post("/{uid}/badges")
+def admin_award_badge(
+    uid: int,
+    body: dict,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    title = str((body or {}).get("title") or "").strip()
+    if not title:
+        raise HTTPException(400, "Thiếu tên huy hiệu")
+    icon = str((body or {}).get("icon") or "🏅").strip()
+    desc = str((body or {}).get("description") or "Huy hiệu do Admin trao tặng.").strip()
+    key = str((body or {}).get("key") or f"custom_{title.lower().replace(' ', '_')[:32]}").strip()
+    awarded = award_badge(db, u.id, key, icon, title, desc)
+    return {"status": "ok", "newly_awarded": awarded}
 
 
 @router.get("", response_model=List[UserOut])

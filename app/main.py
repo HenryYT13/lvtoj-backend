@@ -32,6 +32,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN subtask_config TEXT"))
         if "editorial_md" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN editorial_md TEXT"))
+        if "ai_hint_enabled" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN ai_hint_enabled BOOLEAN DEFAULT 0"))
         # Allow duplicate problem codes distinguished by id
         idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
         for idx_row in idxs:
@@ -93,6 +95,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR(128)"))
         if "google_email" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN google_email VARCHAR(255)"))
+        if "public_favourites" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN public_favourites BOOLEAN DEFAULT 0"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

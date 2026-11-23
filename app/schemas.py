@@ -60,6 +60,7 @@ class UserAvatarUpdate(BaseModel):
 class UserProfileUpdate(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=64)
     new_username: Optional[str] = Field(default=None, min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
+    public_favourites: Optional[bool] = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -109,6 +110,9 @@ class UserProfileOut(BaseModel):
     current_streak: int = 0
     longest_streak: int = 0
     activity_heatmap: List[dict] = []
+    public_favourites: bool = False
+    favourite_problems: List[UserSolvedProblem] = []
+    badges: List[dict] = []
 
 
 class UserPublicListItem(BaseModel):
@@ -192,6 +196,7 @@ class ProblemBase(BaseModel):
     sample_output: str = ""
     subtask_config: Optional[str] = None
     editorial_md: Optional[str] = None
+    ai_hint_enabled: bool = False
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -241,6 +246,7 @@ class ProblemUpdate(BaseModel):
     sample_output: Optional[str] = None
     subtask_config: Optional[str] = None
     editorial_md: Optional[str] = None
+    ai_hint_enabled: Optional[bool] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod

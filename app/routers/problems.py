@@ -18,9 +18,10 @@ from ..auth import (
     require_not_temp_locked,
 )
 from ..database import get_db
-from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, Submission, TestCase, User
+from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, ProblemBookmark, ProblemNote, Submission, TestCase, User
+from ..export_service import build_problems_docx, build_themis_zip
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
-from ..subtask_service import compute_subtask_assignments, parse_subtasks_from_statement
+from ..subtask_service import compute_subtask_assignments, get_problem_subtasks, parse_subtasks_from_statement
 from ..testgen_service import generate_tests_with_groq
 from ..schemas import (
     BulkProblemCreateRequest,
@@ -277,6 +278,11 @@ def list_tags(db: Session = Depends(get_db)):
     for t in db.scalars(select(Problem.tags).where(Problem.is_public == True)).all():
         tags.update(x.strip() for x in (t or "").split(",") if x.strip())
     return sorted(tags)
+
+
+@router.get("/favourites/mine", response_model=List[int])
+def my_favourites(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return list(db.scalars(select(ProblemBookmark.problem_id).where(ProblemBookmark.user_id == user.id)).all())
 
 
 @router.get("/random")
@@ -603,6 +609,148 @@ async def generate_tests_for_problem(
         raise HTTPException(400, str(e))
     except Exception as e:
         raise HTTPException(500, f"Lỗi khi sinh test bằng AI: {str(e)}")
+
+
+@router.post("/{pid}/favourite")
+def toggle_favourite(pid: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    p = _get(db, pid)
+    _check_access(db, p, user)
+    existing = db.scalar(
+        select(ProblemBookmark).where(ProblemBookmark.user_id == user.id, ProblemBookmark.problem_id == p.id)
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+        return {"favourited": False}
+    db.add(ProblemBookmark(user_id=user.id, problem_id=p.id))
+    db.commit()
+    return {"favourited": True}
+
+
+@router.get("/{pid}/note")
+def get_problem_note(pid: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    p = _get(db, pid)
+    note = db.scalar(
+        select(ProblemNote).where(ProblemNote.user_id == user.id, ProblemNote.problem_id == p.id)
+    )
+    return {"content": note.content if note else "", "updated_at": note.updated_at if note else None}
+
+
+@router.put("/{pid}/note")
+def save_problem_note(pid: str, body: dict, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    p = _get(db, pid)
+    content = str((body or {}).get("content") or "")[:10000]
+    note = db.scalar(
+        select(ProblemNote).where(ProblemNote.user_id == user.id, ProblemNote.problem_id == p.id)
+    )
+    if note:
+        note.content = content
+        note.updated_at = datetime.utcnow()
+    else:
+        note = ProblemNote(user_id=user.id, problem_id=p.id, content=content)
+        db.add(note)
+    db.commit()
+    return {"status": "ok", "content": note.content}
+
+
+@router.post("/{pid}/ai-hint")
+def generate_subtask_ai_hint(
+    pid: str,
+    body: Optional[dict] = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from .. import config
+    import urllib.request
+
+    p = _get(db, pid)
+    if not getattr(p, "ai_hint_enabled", False) and user.role != "admin":
+        raise HTTPException(403, "Admin chưa bật AI Hint cho bài tập này.")
+
+    subtasks = get_problem_subtasks(p)
+    req_sid = (body or {}).get("subtask_id")
+    target_sub = None
+    if subtasks:
+        for st in subtasks:
+            if int(st.get("id", 0)) == int(req_sid or subtasks[0].get("id", 1)):
+                target_sub = st
+                break
+        if not target_sub:
+            target_sub = subtasks[0]
+
+    sub_desc = (
+        f"{target_sub.get('name')} ({target_sub.get('percent')}%): {target_sub.get('description', '')}"
+        if target_sub
+        else "Toàn bộ bài (chỉ gợi ý hướng tiếp cận cơ bản)"
+    )
+
+    api_key = config.GROQ_API_KEY or config.DEEPSEEK_API_KEY
+    if not api_key:
+        raise HTTPException(501, "Chưa cấu hình GROQ_API_KEY hoặc DEEPSEEK_API_KEY trên máy chủ.")
+
+    use_groq = bool(config.GROQ_API_KEY)
+    url = "https://api.groq.com/openai/v1/chat/completions" if use_groq else f"{config.DEEPSEEK_BASE_URL.rstrip('/')}/chat/completions"
+    model = config.GROQ_MODEL if use_groq else config.DEEPSEEK_MODEL
+
+    prompt = (
+        f"Bài toán: {p.title}\n"
+        f"Đề bài:\n{(p.statement_md or '')[:3500]}\n\n"
+        f"Học sinh đang xin gợi ý RIÊNG cho: {sub_desc}\n"
+        "YÊU CẦU NGHIÊM NGẶT:\n"
+        "1. CHỈ gợi ý hướng tiếp cận / thuật toán / cấu trúc dữ liệu phù hợp với đúng Subtask này.\n"
+        "2. TUYỆT ĐỐI KHÔNG viết code mẫu (không C++, không Python, không pseudocode chi tiết).\n"
+        "3. Trả lời ngắn gọn bằng tiếng Việt (tối đa 4-5 gạch đầu dòng), có thể dùng LaTeX $...$ cho công thức."
+    )
+
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Bạn là huấn luyện viên tin học giỏi, chỉ đưa gợi ý theo từng subtask, không bao giờ viết code lời giải."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.4,
+        "max_tokens": 500,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "LVTOJ-Hint/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            hint_text = data["choices"][0]["message"]["content"].strip()
+            return {"subtask": target_sub, "hint": hint_text}
+    except Exception as e:
+        raise HTTPException(502, f"Không thể tạo AI Hint lúc này: {e}")
+
+
+@router.get("/{pid}/export-docx")
+def export_problem_docx(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    content = build_problems_docx([p], doc_title=f"{p.code} — {p.title}")
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{p.code}.docx"'},
+    )
+
+
+@router.get("/{pid}/export-themis")
+def export_problem_themis(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    p = _get(db, pid)
+    content = build_themis_zip([p])
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{p.code}-themis.zip"'},
+    )
 
 
 

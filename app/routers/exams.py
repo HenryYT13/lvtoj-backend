@@ -492,3 +492,43 @@ def delete_exam(
     db.delete(exam)
     db.commit()
     return {"ok": True, "message": f"Đã xóa đề thi '{exam.title}' thành công."}
+
+
+@router.get("/{exam_id}/export-docx")
+def export_exam_docx(
+    exam_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    from ..export_service import build_problems_docx
+
+    exam = db.get(Exam, exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đề thi.")
+    probs = [ep.problem for ep in exam.problems if ep.problem]
+    content = build_problems_docx(probs, doc_title=exam.title)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{exam.code or exam.id}.docx"'},
+    )
+
+
+@router.get("/{exam_id}/export-themis")
+def export_exam_themis(
+    exam_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    from ..export_service import build_themis_zip
+
+    exam = db.get(Exam, exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đề thi.")
+    probs = [ep.problem for ep in exam.problems if ep.problem]
+    content = build_themis_zip(probs)
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{exam.code or exam.id}-themis.zip"'},
+    )

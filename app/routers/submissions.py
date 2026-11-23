@@ -22,6 +22,7 @@ from ..discord_notify import format_user_label, notify_discord
 from ..models import Contest, Problem, Submission, User
 from ..notify_service import push_notification
 from ..subtask_service import evaluate_subtasks
+from ..badge_service import evaluate_and_award_badges
 from ..schemas import (
     SubmissionCreate,
     SubmissionDetail,
@@ -130,6 +131,11 @@ def _notify_submission(db: Session, user: User, p: Problem, s: Submission) -> No
         kind="submission",
         link=f"/submissions/{s.id}",
     )
+    if s.verdict == "AC":
+        try:
+            evaluate_and_award_badges(db, user.id)
+        except Exception:
+            pass
     notify_discord(
         f"📝 Nộp bài — [{p.code}] {p.title}",
         color=_VERDICT_COLORS.get(s.verdict, 0x38BDF8),
