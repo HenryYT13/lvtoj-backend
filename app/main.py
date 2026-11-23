@@ -191,7 +191,7 @@ def system_status():
     import time
     import urllib.request
     import urllib.error
-    from .config import settings
+    from . import config as settings
     from .database import SessionLocal
 
     class _R:
@@ -232,7 +232,7 @@ def system_status():
 
     # Docker Judge check
     t0 = time.perf_counter()
-    judge_url = getattr(settings, "JUDGE_SERVER_URL", "http://localhost:2358")
+    judge_url = (settings.JUDGE_SERVER_URL or "http://127.0.0.1:2358")
     try:
         r = httpx.get(f"{judge_url.rstrip('/')}/health", timeout=3.0)
         services.append({
@@ -251,7 +251,7 @@ def system_status():
 
     # PocketBase check
     t0 = time.perf_counter()
-    pb_url = getattr(settings, "POCKETBASE_URL", "http://127.0.0.1:8090")
+    pb_url = (settings.POCKETBASE_URL or "http://127.0.0.1:8090")
     try:
         r = httpx.get(f"{pb_url.rstrip('/')}/api/health", timeout=3.0)
         services.append({
