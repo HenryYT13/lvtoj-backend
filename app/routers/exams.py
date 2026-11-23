@@ -532,3 +532,49 @@ def export_exam_themis(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{exam.code or exam.id}-themis.zip"'},
     )
+
+
+@router.post("/{exam_id}/to-contest")
+def convert_exam_to_contest(
+    exam_id: int,
+    body: Optional[dict] = None,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    from datetime import datetime, timedelta
+    from ..auth import hash_password
+    from ..models import Contest, ContestProblem
+
+    exam = db.get(Exam, exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đề thi.")
+
+    payload = body or {}
+    duration_min = int(payload.get("duration_minutes") or 180)
+    pwd = str(payload.get("password") or "").strip()
+    now = datetime.utcnow()
+    contest = Contest(
+        code=f"{exam.code}-C"[:32],
+        title=str(payload.get("title") or f"Kỳ thi: {exam.title}")[:200],
+        description=exam.description or f"Chuyển từ đề thi {exam.title}",
+        start_time=now,
+        end_time=now + timedelta(minutes=max(10, duration_min)),
+        password_hash=hash_password(pwd) if pwd else None,
+        is_public=bool(payload.get("is_public", exam.is_public)),
+        allowed_role=exam.allowed_role,
+    )
+    db.add(contest)
+    db.flush()
+
+    for idx, ep in enumerate(exam.problems):
+        db.add(
+            ContestProblem(
+                contest_id=contest.id,
+                problem_id=ep.problem_id,
+                points=ep.points or 100.0,
+                order_index=ep.order_index if ep.order_index is not None else idx,
+            )
+        )
+    db.commit()
+    db.refresh(contest)
+    return {"id": contest.id, "code": contest.code, "title": contest.title}

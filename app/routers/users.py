@@ -1,7 +1,11 @@
 from datetime import datetime, timedelta
+import csv
+import io
+import json
+import secrets
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -382,6 +386,87 @@ def admin_award_badge(
     key = str((body or {}).get("key") or f"custom_{title.lower().replace(' ', '_')[:32]}").strip()
     awarded = award_badge(db, u.id, key, icon, title, desc)
     return {"status": "ok", "newly_awarded": awarded}
+
+
+@router.get("/me/templates")
+def get_my_templates(user: User = Depends(get_current_user)):
+    raw = getattr(user, "custom_templates", None)
+    try:
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
+@router.put("/me/templates")
+def save_my_templates(
+    body: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    cleaned = {str(k)[:16]: str(v)[:50000] for k, v in (body or {}).items() if isinstance(v, str)}
+    user.custom_templates = json.dumps(cleaned, ensure_ascii=False)
+    db.commit()
+    return cleaned
+
+
+@router.post("/{uid}/mute-comments")
+def mute_user_comments(
+    uid: int,
+    body: dict,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    u = db.get(User, uid)
+    if not u:
+        raise HTTPException(404, "User not found")
+    hours = float((body or {}).get("hours", 24))
+    if hours <= 0:
+        u.comment_muted_until = None
+    else:
+        u.comment_muted_until = datetime.utcnow() + timedelta(hours=hours)
+    db.commit()
+    return {"status": "ok", "comment_muted_until": u.comment_muted_until}
+
+
+@router.post("/bulk-import")
+async def bulk_import_users(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    raw = (await file.read()).decode("utf-8-sig", errors="ignore")
+    reader = csv.reader(io.StringIO(raw))
+    created = []
+    skipped = []
+    alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+    for row in reader:
+        if not row:
+            continue
+        uname = row[0].strip()
+        if not uname or uname.lower() in ("username", "tên đăng nhập", "ma_sv"):
+            continue
+        if db.scalar(select(User.id).where(User.username == uname)):
+            skipped.append(uname)
+            continue
+        dname = row[1].strip()[:64] if len(row) > 1 and row[1].strip() else None
+        trole = row[2].strip()[:64] if len(row) > 2 and row[2].strip() else "Khác"
+        pwd = "".join(secrets.choice(alphabet) for _ in range(12))
+        u = User(
+            username=uname[:32],
+            display_name=dname,
+            password_hash=hash_password(pwd),
+            role="student",
+            team_role=trole,
+            is_approved=True,
+            is_banned=False,
+            must_change_password=True,
+        )
+        db.add(u)
+        created.append({"username": u.username, "display_name": dname or "", "team_role": trole, "password": pwd})
+
+    db.commit()
+    return {"created": created, "skipped": skipped}
 
 
 @router.get("", response_model=List[UserOut])

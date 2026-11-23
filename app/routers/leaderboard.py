@@ -1,7 +1,8 @@
+from datetime import datetime, timedelta
 from typing import List, Union
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from .. import config
@@ -13,9 +14,11 @@ from ..schemas import LeaderboardRow
 router = APIRouter(prefix="/api/leaderboard", tags=["leaderboard"])
 
 
-def _compute_leaderboard(db: Session) -> List[LeaderboardRow]:
+def _compute_leaderboard(db: Session, since: datetime = None) -> List[LeaderboardRow]:
     locked_pids = get_dt_lvt_locked_problem_ids(db)
     sub_filter = Submission.problem_id.notin_(locked_pids) if locked_pids else True
+    if since is not None:
+        sub_filter = and_(sub_filter, Submission.created_at >= since)
     # Best partial score per (user, problem): 100 * passed / total
     ratio = func.max(Submission.passed_tests * 100.0 / func.nullif(Submission.total_tests, 0))
     best = (select(Submission.user_id, Submission.problem_id,
@@ -41,6 +44,16 @@ def _compute_leaderboard(db: Session) -> List[LeaderboardRow]:
         out.append(LeaderboardRow(rank=rank, user_id=uid, username=name, solved=int(solved),
                                   score=round(float(score), 2), submissions=int(cnt)))
     return out
+
+
+@router.get("/monthly", response_model=Union[List[LeaderboardRow], dict])
+def monthly_leaderboard(db: Session = Depends(get_db)):
+    if not config.RANKING_ENABLED:
+        return {"enabled": False, "message": "Bảng xếp hạng tạm tắt."}
+    now_vn = datetime.utcnow() + timedelta(hours=7)
+    month_start_vn = now_vn.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    month_start_utc = month_start_vn - timedelta(hours=7)
+    return _compute_leaderboard(db, since=month_start_utc)
 
 
 @router.get("", response_model=Union[List[LeaderboardRow], dict])

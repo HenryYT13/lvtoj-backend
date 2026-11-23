@@ -110,6 +110,10 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN public_favourites BOOLEAN DEFAULT 0"))
         if "active_session_token" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN active_session_token VARCHAR(64)"))
+        if "custom_templates" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN custom_templates TEXT"))
+        if "comment_muted_until" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN comment_muted_until DATETIME"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

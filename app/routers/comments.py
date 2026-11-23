@@ -84,6 +84,12 @@ def create_problem_comment(
     """Post a comment on a problem. Moderated by local server filter; non-admin comments require Admin approval."""
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Tài khoản của bạn đã bị khóa (banned).")
+    muted_until = getattr(user, "comment_muted_until", None)
+    if muted_until and muted_until > datetime.utcnow() and user.role != "admin":
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"Bạn đang bị tạm tắt quyền bình luận đến {muted_until.strftime('%H:%M %d/%m/%Y')} UTC.",
+        )
 
     prob = db.get(Problem, problem_id)
     if not prob:

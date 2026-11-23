@@ -878,4 +878,99 @@ def list_shared_solutions(
     return out
 
 
+@router.post("/{pid}/report")
+def report_problem_issue(
+    pid: str,
+    body: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from ..discord_notify import format_user_label, notify_discord
+
+    p = _get(db, pid)
+    reason = str((body or {}).get("reason") or "").strip()
+    if not reason:
+        raise HTTPException(400, "Vui lòng nhập nội dung báo lỗi.")
+    notify_discord(
+        f"🚩 Báo lỗi đề / test mẫu — [{p.code}] {p.title}",
+        description=reason[:1000],
+        color=0xEF4444,
+        fields=[{"name": "Người báo", "value": format_user_label(user)}],
+    )
+    return {"status": "ok", "message": "Đã gửi báo lỗi tới Admin."}
+
+
+@router.post("/check-duplicate")
+def check_duplicate_problem(
+    body: dict,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    import difflib
+
+    title = str((body or {}).get("title") or "").strip().lower()
+    stmt_md = str((body or {}).get("statement_md") or "").strip().lower()[:2000]
+    all_probs = db.scalars(select(Problem)).all()
+    matches = []
+    for p in all_probs:
+        t_sim = difflib.SequenceMatcher(None, title, (p.title or "").lower()).ratio() if title else 0.0
+        s_sim = difflib.SequenceMatcher(None, stmt_md, (p.statement_md or "").lower()[:2000]).ratio() if stmt_md else 0.0
+        score = max(t_sim, s_sim)
+        if score >= 0.65:
+            matches.append({"id": p.id, "code": p.code, "title": p.title, "similarity": round(score * 100, 1)})
+    matches.sort(key=lambda x: -x["similarity"])
+    return {"matches": matches[:5]}
+
+
+@router.post("/ocr-image")
+async def ocr_problem_image(
+    file: UploadFile = File(...),
+    _: User = Depends(require_admin),
+):
+    import base64
+    import urllib.request
+    from .. import config
+
+    api_key = config.GROQ_API_KEY
+    if not api_key:
+        raise HTTPException(501, "Chưa cấu hình GROQ_API_KEY để tách đề từ ảnh.")
+
+    raw = await file.read()
+    b64 = base64.b64encode(raw).decode("ascii")
+    mime = file.content_type or "image/png"
+    payload = json.dumps({
+        "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Hãy trích xuất toàn bộ đề bài lập trình từ ảnh này sang Markdown chuẩn tiếng Việt kèm công thức toán LaTeX ($...$ hoặc $$...$$). Chỉ trả về nội dung Markdown.",
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
+        "temperature": 0.2,
+        "max_tokens": 2500,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "LVTOJ-OCR/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {"markdown": data["choices"][0]["message"]["content"].strip()}
+    except Exception as e:
+        raise HTTPException(502, f"Lỗi OCR ảnh: {e}")
+
+
 

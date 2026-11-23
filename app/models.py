@@ -27,6 +27,8 @@ class User(Base):
     google_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
     public_favourites: Mapped[bool] = mapped_column(Boolean, default=False)
     active_session_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    custom_templates: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    comment_muted_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
