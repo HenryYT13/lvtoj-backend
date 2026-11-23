@@ -455,16 +455,76 @@ def normalize_io_slug(val: Optional[str], default_code: str = "") -> str:
     return s.upper() if s else default_code.upper().strip()
 
 
+def _strip_accents_pascal(text: str) -> str:
+    import unicodedata
+    s = (text or "").replace("đ", "d").replace("Đ", "D")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    words = re.findall(r"[A-Za-z0-9]+", s)
+    return "".join(w[:1].upper() + w[1:] for w in words) or "ToanQuoc"
+
+
+def format_exam_title_and_code(
+    category: str,
+    year: int,
+    organizer: str,
+    school_year: Optional[str] = None,
+) -> tuple[str, str]:
+    """Format exam title as '<Round> | <SchoolYear> | Tỉnh / Thành phố <Province>' and slug as '<PREFIX>-<Province>-<YY1YY2>'."""
+    round_map = {
+        "Tuyển sinh 10 Chuyên": ("TS10", "TS10"),
+        "HSG THCS": ("HSG THCS", "HSGT"),
+        "HSG THPT": ("HSG THPT", "HSGT"),
+        "HSG Quốc gia": ("HSG Quốc gia", "HSGQG"),
+        "Chọn Đội tuyển": ("Chọn ĐT", "DTQG"),
+        "Đề luyện Đội tuyển": ("Đề luyện Đội tuyển", "DLDT"),
+        "Olympic 30/4": ("Olympic 30/4", "OLY304"),
+        "Tin học trẻ": ("Tin học trẻ", "THT"),
+        "Duyên hải Bắc Bộ": ("Duyên hải Bắc Bộ", "DHBB"),
+        "Trại hè Hùng Vương": ("Trại hè Hùng Vương", "THHV"),
+    }
+    round_label, prefix = round_map.get(category, (category or "HSG", "EXAM"))
+
+    sy = (school_year or "").strip()
+    m_sy = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", sy)
+    if m_sy:
+        y1, y2 = int(m_sy.group(1)), int(m_sy.group(2))
+        sy_display = f"{y1} - {y2}"
+        yr_slug = f"{str(y1)[-2:]}{str(y2)[-2:]}"
+    else:
+        y2 = int(year or 2026)
+        y1 = y2 - 1
+        sy_display = f"{y1} - {y2}"
+        yr_slug = f"{str(y1)[-2:]}{str(y2)[-2:]}"
+
+    org_clean = (organizer or "Toàn quốc").strip()
+    if org_clean in ("Toàn quốc", "Không xác định", ""):
+        org_display = org_clean or "Toàn quốc"
+        org_slug = _strip_accents_pascal(org_display)
+    elif org_clean.lower().startswith(("tỉnh", "thành phố", "tp.", "tp ", "trường")):
+        org_display = org_clean
+        org_slug = _strip_accents_pascal(re.sub(r"^(?:Tỉnh|Thành phố|TP\.?)\s*", "", org_clean, flags=re.I))
+    else:
+        org_display = f"Tỉnh / Thành phố {org_clean}"
+        org_slug = _strip_accents_pascal(org_clean)
+
+    title = f"{round_label} | {sy_display} | {org_display}"
+    code = f"{prefix}-{org_slug}-{yr_slug}"
+    return title, code
+
+
 def extract_exam_info_heuristic(full_text: str) -> Dict:
     """Extract contest title, category (đợt thi: HSG, TS10, etc.), year (năm thi), and organizer from contest text."""
     header = full_text[:2500]
     header_lower = header.lower()
 
-    # 1. Year (năm thi)
+    # 1. Year (năm thi) & school year
     year = 2025
+    school_year = None
     m_year = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", header)
     if m_year:
         y1, y2 = int(m_year.group(1)), int(m_year.group(2))
+        school_year = f"{y1} - {y2}"
         # Với năm học Y1 - Y2 (VD: 2024 - 2025), kỳ thi diễn ra vào năm kết thúc Y2 (2025)
         if y2 - y1 == 1 and y2 <= 2035:
             year = y2
@@ -517,20 +577,15 @@ def extract_exam_info_heuristic(full_text: str) -> Dict:
             org = p
             break
 
-    # 4. Form title
-    if cat == "Tuyển sinh 10 Chuyên":
-        title = f"Tuyển sinh 10 chuyên Tin {org} {year}"
-    elif cat == "HSG THPT":
-        title = f"HSG12 {org} {year}"
-    elif cat == "Chọn Đội tuyển":
-        title = f"Chọn ĐTQG {org} {year}"
-    else:
-        title = f"{cat} {org} {year}"
+    # 4. Form title & slug
+    title, code = format_exam_title_and_code(cat, year, org, school_year=school_year)
 
     return {
+        "code": code,
         "title": title,
         "category": cat,
         "year": year,
+        "school_year": school_year or f"{year - 1} - {year}",
         "organizer": org,
         "scope": org,
     }
@@ -1013,11 +1068,18 @@ def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[
     if not actual_year:
         actual_year = 2025
 
+    final_cat = exam_info_raw.get("category") or heur["category"]
+    final_org = exam_info_raw.get("organizer") or heur["organizer"]
+    final_sy = exam_info_raw.get("school_year") or heur.get("school_year")
+    fmt_title, fmt_code = format_exam_title_and_code(final_cat, actual_year, final_org, school_year=final_sy)
+
     exam_info = {
-        "title": exam_info_raw.get("title") or heur["title"],
-        "category": exam_info_raw.get("category") or heur["category"],
+        "code": fmt_code,
+        "title": fmt_title,
+        "category": final_cat,
         "year": actual_year,
-        "organizer": exam_info_raw.get("organizer") or heur["organizer"],
+        "school_year": final_sy or f"{actual_year - 1} - {actual_year}",
+        "organizer": final_org,
         "scope": exam_info_raw.get("scope") or heur["scope"],
     }
 
