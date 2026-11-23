@@ -153,15 +153,49 @@ def notify_discord(
                     "Authorization": f"Bot {config.DISCORD_BOT_TOKEN}",
                     "User-Agent": "LVTOJ-Notifier/1.0",
                 }
+                req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=5):
+                        return
+                except Exception as bot_exc:
+                    logger.warning("Discord Bot send failed (%s), falling back to webhook", bot_exc)
+                    if not webhook_url:
+                        return
+                    # Rebuild payload without components and with signed links if moderation was requested
+                    fb_fields = list(fields or [])
+                    if moderation:
+                        links = build_moderation_links(*moderation)
+                        if links:
+                            fb_fields.append({"name": "Hành động nhanh", "value": links, "inline": False})
+                    fb_embed = dict(embed)
+                    if fb_fields:
+                        fb_embed["fields"] = [
+                            {
+                                "name": str(f.get("name", ""))[:256],
+                                "value": str(f.get("value", "-"))[:1024] or "-",
+                                "inline": bool(f.get("inline", True)),
+                            }
+                            for f in fb_fields[:25]
+                        ]
+                    fb_payload = {k: v for k, v in payload.items() if k != "components"}
+                    fb_payload["embeds"] = [fb_embed]
+                    fb_req = urllib.request.Request(
+                        webhook_url,
+                        data=json.dumps(fb_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "User-Agent": "LVTOJ-Notifier/1.0"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(fb_req, timeout=5):
+                        return
             else:
-                url = webhook_url
-                headers = {
-                    "Content-Type": "application/json",
-                    "User-Agent": "LVTOJ-Notifier/1.0",
-                }
-            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=5):
-                pass
+                req = urllib.request.Request(
+                    webhook_url,
+                    data=data,
+                    headers={"Content-Type": "application/json", "User-Agent": "LVTOJ-Notifier/1.0"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5):
+                    return
         except Exception as exc:
             logger.debug("Discord notify send failed: %s", exc)
 
