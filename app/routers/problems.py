@@ -973,4 +973,81 @@ async def ocr_problem_image(
         raise HTTPException(502, f"Lỗi OCR ảnh: {e}")
 
 
+@router.get("/{problem_id}/difficulty-votes")
+def get_difficulty_votes(
+    problem_id: int,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_optional_user),
+):
+    from ..models import ProblemDifficultyVote
+
+    rows = (
+        db.query(ProblemDifficultyVote)
+        .filter(ProblemDifficultyVote.problem_id == problem_id)
+        .all()
+    )
+    counts = {"easy": 0, "medium": 0, "hard": 0}
+    my_vote = None
+    for r in rows:
+        if r.vote in counts:
+            counts[r.vote] += 1
+        if current_user and r.user_id == current_user.id:
+            my_vote = r.vote
+    total = sum(counts.values())
+    return {"counts": counts, "total": total, "my_vote": my_vote}
+
+
+@router.post("/{problem_id}/difficulty-votes")
+def vote_difficulty(
+    problem_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from ..models import ProblemDifficultyVote, Submission
+
+    vote = (payload or {}).get("vote")
+    if vote not in ("easy", "medium", "hard"):
+        raise HTTPException(400, "Mức độ không hợp lệ (easy, medium, hard)")
+
+    problem = db.query(Problem).filter(Problem.id == problem_id).first()
+    if not problem:
+        raise HTTPException(404, "Không tìm thấy bài tập")
+
+    if current_user.role != "admin":
+        has_ac = (
+            db.query(Submission)
+            .filter(
+                Submission.problem_id == problem_id,
+                Submission.user_id == current_user.id,
+                Submission.status == "AC",
+            )
+            .first()
+        )
+        if not has_ac:
+            raise HTTPException(403, "Bạn cần AC bài này trước khi bình chọn độ khó")
+
+    existing = (
+        db.query(ProblemDifficultyVote)
+        .filter(
+            ProblemDifficultyVote.problem_id == problem_id,
+            ProblemDifficultyVote.user_id == current_user.id,
+        )
+        .first()
+    )
+    if existing:
+        existing.vote = vote
+    else:
+        db.add(
+            ProblemDifficultyVote(
+                problem_id=problem_id,
+                user_id=current_user.id,
+                vote=vote,
+            )
+        )
+    db.commit()
+    return get_difficulty_votes(problem_id, db, current_user)
+
+
+
 

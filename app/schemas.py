@@ -197,6 +197,7 @@ class ProblemBase(BaseModel):
     subtask_config: Optional[str] = None
     editorial_md: Optional[str] = None
     ai_hint_enabled: bool = False
+    publish_at: Optional[datetime] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -247,6 +248,7 @@ class ProblemUpdate(BaseModel):
     subtask_config: Optional[str] = None
     editorial_md: Optional[str] = None
     ai_hint_enabled: Optional[bool] = None
+    publish_at: Optional[datetime] = None
     test_case_subtasks: Optional[List[dict]] = None  # [{"id": int, "subtask": Optional[int]}]
 
     @field_validator("io_filename", mode="before")
@@ -511,6 +513,7 @@ class ExamListItem(BaseModel):
     description: str = ""
     is_public: bool = True
     allowed_role: Optional[str] = None
+    publish_at: Optional[datetime] = None
     problem_count: int = 0
     total_points: float = 0.0
     user_score: float = 0.0
@@ -530,6 +533,7 @@ class ExamDetail(BaseModel):
     description: str = ""
     is_public: bool = True
     allowed_role: Optional[str] = None
+    publish_at: Optional[datetime] = None
     total_points: float = 0.0
     user_score: float = 0.0
     user_progress: float = 0.0
@@ -554,6 +558,7 @@ class ExamCreate(BaseModel):
     description: Optional[str] = ""
     is_public: bool = True
     allowed_role: Optional[str] = None
+    publish_at: Optional[datetime] = None
     problems: List[ExamProblemInput] = []
 
 
@@ -568,6 +573,7 @@ class ExamUpdate(BaseModel):
     description: Optional[str] = None
     is_public: Optional[bool] = None
     allowed_role: Optional[str] = None
+    publish_at: Optional[datetime] = None
     problems: Optional[List[ExamProblemInput]] = None
 
 

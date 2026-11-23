@@ -55,6 +55,7 @@ class Problem(Base):
     subtask_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     editorial_md: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     ai_hint_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    publish_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -89,6 +90,7 @@ class Contest(Base):
     password_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)  # Lock bằng mật khẩu
     is_public: Mapped[bool] = mapped_column(Boolean, default=True)
     allowed_role: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    reminded_15m: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     problems: Mapped[List["ContestProblem"]] = relationship(
@@ -170,6 +172,7 @@ class Exam(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     is_public: Mapped[bool] = mapped_column(Boolean, default=True)
     allowed_role: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    publish_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     problems: Mapped[List["ExamProblem"]] = relationship(
@@ -348,5 +351,16 @@ class UserSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     user: Mapped[User] = relationship()
+
+
+class ProblemDifficultyVote(Base):
+    __tablename__ = "problem_difficulty_votes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    difficulty: Mapped[str] = mapped_column(String(16))  # easy | medium | hard
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("problem_id", "user_id", name="uq_prob_diff_vote"),)
 
 

@@ -124,9 +124,22 @@ with engine.connect() as conn:
             cols = [row[1] for row in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()]
             if "allowed_role" not in cols:
                 conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN allowed_role VARCHAR(64)"))
+            if tbl == "contests" and "reminded_15m" not in cols:
+                conn.execute(text("ALTER TABLE contests ADD COLUMN reminded_15m BOOLEAN DEFAULT 0"))
+            if tbl == "exams" and "publish_at" not in cols:
+                conn.execute(text("ALTER TABLE exams ADD COLUMN publish_at DATETIME"))
             conn.commit()
         except Exception as e:
             print(f"[migration warning] {tbl}: {e}")
+
+    # 5. Check problems.publish_at
+    try:
+        pcols = [row[1] for row in conn.execute(text("PRAGMA table_info(problems)")).fetchall()]
+        if "publish_at" not in pcols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN publish_at DATETIME"))
+            conn.commit()
+    except Exception as e:
+        print(f"[migration warning] problems.publish_at: {e}")
 
     # 5. Check comments columns
     try:
@@ -169,3 +182,144 @@ for r in (auth, backup, problems, contests, exams, submissions, leaderboard, use
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/status")
+def system_status():
+    import time
+    import httpx
+    from .config import settings
+    from .database import SessionLocal
+
+    services = [
+        {"name": "Backend API", "status": "ok", "latency_ms": 0, "detail": "FastAPI đang hoạt động"}
+    ]
+
+    # SQLite check
+    t0 = time.perf_counter()
+    try:
+        with SessionLocal() as db:
+            db.execute(text("SELECT 1"))
+        services.append({
+            "name": "SQLite Database",
+            "status": "ok",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": "Kết nối bình thường",
+        })
+    except Exception as e:
+        services.append({
+            "name": "SQLite Database",
+            "status": "down",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": str(e)[:120],
+        })
+
+    # Docker Judge check
+    t0 = time.perf_counter()
+    judge_url = getattr(settings, "JUDGE_SERVER_URL", "http://localhost:2358")
+    try:
+        r = httpx.get(f"{judge_url.rstrip('/')}/health", timeout=3.0)
+        services.append({
+            "name": "Docker Judge",
+            "status": "ok" if r.status_code < 400 else "degraded",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": f"HTTP {r.status_code}",
+        })
+    except Exception as e:
+        services.append({
+            "name": "Docker Judge",
+            "status": "down",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": str(e)[:120],
+        })
+
+    # PocketBase check
+    t0 = time.perf_counter()
+    pb_url = getattr(settings, "POCKETBASE_URL", "http://127.0.0.1:8090")
+    try:
+        r = httpx.get(f"{pb_url.rstrip('/')}/api/health", timeout=3.0)
+        services.append({
+            "name": "PocketBase",
+            "status": "ok" if r.status_code < 400 else "degraded",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": f"HTTP {r.status_code}",
+        })
+    except Exception as e:
+        services.append({
+            "name": "PocketBase",
+            "status": "down",
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail": str(e)[:120],
+        })
+
+    overall = "ok"
+    if any(s["status"] == "down" for s in services):
+        overall = "degraded"
+    return {"overall": overall, "services": services}
+
+
+def _scheduler_loop():
+    import time
+    from datetime import datetime, timedelta
+    from .database import SessionLocal
+    from .models import Problem, Exam, Contest
+    from .routers.notifications import broadcast_notification
+
+    while True:
+        try:
+            now = datetime.utcnow()
+            with SessionLocal() as db:
+                # 1. Auto-publish scheduled problems
+                due_probs = (
+                    db.query(Problem)
+                    .filter(Problem.publish_at.isnot(None), Problem.publish_at <= now)
+                    .all()
+                )
+                for p in due_probs:
+                    p.is_public = True
+                    p.publish_at = None
+
+                # 2. Auto-publish scheduled exams
+                due_exams = (
+                    db.query(Exam)
+                    .filter(Exam.publish_at.isnot(None), Exam.publish_at <= now)
+                    .all()
+                )
+                for ex in due_exams:
+                    ex.is_public = True
+                    ex.publish_at = None
+
+                # 3. 15-minute contest reminder
+                soon = now + timedelta(minutes=15)
+                due_contests = (
+                    db.query(Contest)
+                    .filter(
+                        Contest.is_public == True,
+                        Contest.reminded_15m == False,
+                        Contest.start_time > now,
+                        Contest.start_time <= soon,
+                    )
+                    .all()
+                )
+                for c in due_contests:
+                    c.reminded_15m = True
+                    try:
+                        broadcast_notification(
+                            db,
+                            title=f"⏰ Kỳ thi sắp bắt đầu: {c.title}",
+                            body="Kỳ thi sẽ bắt đầu trong vòng 15 phút nữa. Hãy chuẩn bị sẵn sàng!",
+                            url=f"/contests/{c.id}",
+                        )
+                    except Exception as ne:
+                        print(f"[scheduler] notify error: {ne}")
+
+                if due_probs or due_exams or due_contests:
+                    db.commit()
+        except Exception as e:
+            print(f"[scheduler] loop error: {e}")
+        time.sleep(60)
+
+
+import threading as _threading
+_scheduler_thread = _threading.Thread(target=_scheduler_loop, daemon=True)
+_scheduler_thread.start()
