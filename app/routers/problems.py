@@ -450,9 +450,8 @@ def import_themis_dir(body: DirectoryImportRequest, db: Session = Depends(get_db
 def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     results = []
     for item in body.problems:
-        p = db.scalar(select(Problem).where(Problem.code == item.code))
         data = item.model_dump(exclude={"test_cases"})
-        data["io_filename"] = _norm_io(data.get("io_filename"))
+        data["io_filename"] = _norm_io(data.get("io_filename") or item.code)
         if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
             try:
                 t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"])
@@ -463,13 +462,19 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
             except Exception:
                 pass
 
-        if not p:
-            p = Problem(**data)
-            db.add(p)
-            db.flush()
-        else:
-            for k, v in data.items():
-                setattr(p, k, v)
+        # Never overwrite an existing problem on duplicate code; auto-suffix (_2, _3, ...)
+        base_code = data["code"]
+        candidate = base_code
+        suffix = 2
+        while db.scalar(select(Problem).where(Problem.code == candidate)):
+            suffix_str = f"_{suffix}"
+            candidate = f"{base_code[:32 - len(suffix_str)]}{suffix_str}"
+            suffix += 1
+        data["code"] = candidate
+
+        p = Problem(**data)
+        db.add(p)
+        db.flush()
 
         p.test_cases = [TestCase(problem_id=p.id, **tc.model_dump()) for tc in item.test_cases]
         db.commit()
