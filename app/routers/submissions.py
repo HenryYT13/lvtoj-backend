@@ -356,6 +356,63 @@ def list_submissions(
     return [_out(s) for s in db.scalars(stmt.offset(offset).limit(limit)).all()]
 
 
+@router.get("/stats")
+def submission_verdict_stats(
+    db: Session = Depends(get_db),
+    current: Optional[User] = Depends(get_optional_user),
+):
+    """Public verdict breakdown across accessible submissions for pie chart."""
+    from sqlalchemy import func as _func
+
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    stmt = select(Submission.verdict, _func.count(Submission.id))
+    if locked_pids and not has_role_access(current, "H/S đội tuyển LVT"):
+        stmt = stmt.where(Submission.problem_id.notin_(locked_pids))
+    rows = db.execute(stmt.group_by(Submission.verdict)).all()
+    counts = {str(v): int(c) for v, c in rows if v}
+    total = sum(counts.values())
+    return {"total": total, "verdicts": counts}
+
+
+@router.get("/compare")
+def compare_submissions(
+    a: int = Query(...),
+    b: int = Query(...),
+    db: Session = Depends(get_db),
+    current: Optional[User] = Depends(get_optional_user),
+):
+    """Compare two submissions side-by-side with line diff."""
+    import difflib
+
+    sa = db.get(Submission, a)
+    sb = db.get(Submission, b)
+    if not sa or not sb:
+        raise HTTPException(404, "Không tìm thấy một hoặc cả hai bài nộp")
+
+    locked_pids = get_dt_lvt_locked_problem_ids(db)
+    for s in (sa, sb):
+        if s.problem_id in locked_pids:
+            if not current or (current.role != "admin" and current.id != s.user_id):
+                raise HTTPException(403, "Chỉ Admin và tác giả mới có thể xem mã nguồn bài nộp ĐT LVT.")
+
+    lines_a = (sa.source_code or "").splitlines()
+    lines_b = (sb.source_code or "").splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            lines_a,
+            lines_b,
+            fromfile=f"#{sa.id} ({sa.user.username if sa.user else '?'})",
+            tofile=f"#{sb.id} ({sb.user.username if sb.user else '?'})",
+            lineterm="",
+        )
+    )
+    return {
+        "a": _out(sa, detail=True),
+        "b": _out(sb, detail=True),
+        "diff_lines": diff_lines,
+    }
+
+
 @router.get("/{sid}", response_model=SubmissionDetail)
 def get_submission(
     sid: int,
