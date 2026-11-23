@@ -152,6 +152,62 @@ with engine.connect() as conn:
     except Exception as e:
         print(f"[migration warning] comments: {e}")
 
+    # 6. Normalize exam titles according to: '<Round> | <SchoolYear> | Tỉnh / Thành phố <Province>'
+    try:
+        round_map = {
+            "Tuyển sinh 10 Chuyên": "TS10",
+            "HSG THCS": "HSG THCS",
+            "HSG THPT": "HSG THPT",
+            "HSG Quốc gia": "HSG Quốc gia",
+            "Chọn Đội tuyển": "Chọn ĐT",
+            "Đề luyện Đội tuyển": "Đề luyện Đội tuyển",
+            "Olympic 30/4": "Olympic 30/4",
+            "Tin học trẻ": "Tin học trẻ",
+            "Duyên hải Bắc Bộ": "Duyên hải Bắc Bộ",
+            "Trại hè Hùng Vương": "Trại hè Hùng Vương",
+        }
+        exam_rows = conn.execute(text("SELECT id, code, title, category, scope, organizer, year, description FROM exams")).fetchall()
+        for r in exam_rows:
+            eid, code, title, cat, scope, org, yr, desc = r
+            if title and " | " in title:
+                continue
+            round_label = round_map.get(cat, cat or "HSG")
+            desc_str = desc or ""
+            full_str = f"{title or ''} {desc_str} {code or ''}"
+            sy_match = re.search(r"(20\d\d)\s*[-–/]\s*(20\d\d)", full_str)
+            if sy_match:
+                y1, y2 = int(sy_match.group(1)), int(sy_match.group(2))
+                sy_str = f"{y1} - {y2}"
+            else:
+                yr_short = re.search(r"(\d\d)(\d\d)", code or "")
+                if yr_short and int(yr_short.group(2)) - int(yr_short.group(1)) == 1:
+                    y1 = 2000 + int(yr_short.group(1))
+                    y2 = 2000 + int(yr_short.group(2))
+                    sy_str = f"{y1} - {y2}"
+                elif "2027" in full_str:
+                    sy_str = "2026 - 2027"
+                else:
+                    y2 = int(yr or 2026)
+                    sy_str = f"{y2 - 1} - {y2}"
+
+            prov_candidate = scope if scope not in ("Không xác định", "Toàn quốc", "Lê Văn Tám", "", None) else (org if org not in ("Không xác định", "Toàn quốc", "Lê Văn Tám", "", None) else "Quảng Ninh")
+            prov = re.sub(r"^(?:Tỉnh|Thành phố|TP\.?)\s*", "", prov_candidate or "Quảng Ninh", flags=re.I).strip()
+            if prov.lower().startswith("trường"):
+                prov = "Quảng Ninh"
+            org_display = f"Tỉnh / Thành phố {prov}" if prov not in ("Toàn quốc", "Không xác định") else prov
+            new_title = f"{round_label} | {sy_str} | {org_display}"
+
+            clean_scope = prov if prov not in ("Toàn quốc", "Không xác định") else (scope or "Toàn quốc")
+            clean_org = "Trường THCS Lê Văn Tám" if org in ("Lê Văn Tám", "Không xác định", "", None) else org
+
+            conn.execute(
+                text("UPDATE exams SET title = :title, scope = :scope, organizer = :org WHERE id = :id"),
+                {"title": new_title, "scope": clean_scope, "org": clean_org, "id": eid}
+            )
+        conn.commit()
+    except Exception as e:
+        print(f"[migration warning] exam titles: {e}")
+
 app = FastAPI(title="School OJ API", version="1.1.0")
 sync_from_pocketbase(SessionLocal)
 attach_pb_listeners(SessionLocal)

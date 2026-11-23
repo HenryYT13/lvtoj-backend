@@ -498,15 +498,16 @@ def format_exam_title_and_code(
         yr_slug = f"{str(y1)[-2:]}{str(y2)[-2:]}"
 
     org_clean = (organizer or "Toàn quốc").strip()
-    if org_clean in ("Toàn quốc", "Không xác định", ""):
-        org_display = org_clean or "Toàn quốc"
+    prov = re.sub(r"^(?:Tỉnh|Thành phố|TP\.?)\s*", "", org_clean, flags=re.I).strip()
+    if prov in ("Toàn quốc", "Không xác định", ""):
+        org_display = prov or "Toàn quốc"
         org_slug = _strip_accents_pascal(org_display)
-    elif org_clean.lower().startswith(("tỉnh", "thành phố", "tp.", "tp ", "trường")):
+    elif org_clean.lower().startswith("trường"):
         org_display = org_clean
-        org_slug = _strip_accents_pascal(re.sub(r"^(?:Tỉnh|Thành phố|TP\.?)\s*", "", org_clean, flags=re.I))
+        org_slug = _strip_accents_pascal(re.sub(r"^trường\s*(?:thcs|thpt)?\s*", "", org_clean, flags=re.I))
     else:
-        org_display = f"Tỉnh / Thành phố {org_clean}"
-        org_slug = _strip_accents_pascal(org_clean)
+        org_display = f"Tỉnh / Thành phố {prov}"
+        org_slug = _strip_accents_pascal(prov)
 
     title = f"{round_label} | {sy_display} | {org_display}"
     code = f"{prefix}-{org_slug}-{yr_slug}"
@@ -1207,7 +1208,9 @@ BẢNG TEST VÍ DỤ BẮT BUỘC ĐỊNH DẠNG BẢNG MARKDOWN:
 QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM THI):
 1. Thông tin kỳ thi (exam_info):
    - Đọc kỹ phần tiêu đề / mở đầu của đề thi trong PDF để trích xuất:
-     + "title": Tên đề thi (ví dụ: "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025", "HSG12 Bắc Ninh 2025", "Chọn ĐTQG Đà Nẵng 2025").
+     + "title": Tên đề thi BẮT BUỘC định dạng theo chuẩn:
+       "<Đợt thi (HSG / TS10 / etc)> | <Năm học thi (2025 - 2026 / etc)> | Tỉnh / Thành phố <Tỉnh / Thành phố (Quảng Ninh / Bắc Ninh / etc)>"
+       (ví dụ: "TS10 | 2025 - 2026 | Tỉnh / Thành phố Bắc Ninh", "HSG THCS | 2025 - 2026 | Tỉnh / Thành phố Quảng Ninh", "Chọn ĐT | 2024 - 2025 | Tỉnh / Thành phố Đà Nẵng", "Đề luyện Đội tuyển | 2025 - 2026 | Tỉnh / Thành phố Quảng Ninh").
      + "category": Đợt thi chuẩn, BẮT BUỘC chọn 1 trong các giá trị:
        "Tuyển sinh 10 Chuyên" (nếu là thi vào 10 chuyên Tin)
        "HSG THPT" (nếu là HSG tỉnh/thành phố THPT, HSG cấp tỉnh)
@@ -1240,7 +1243,7 @@ QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:
 Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (không thêm chữ gì ngoài JSON, không thêm markdown code blocks):
 {
   "exam_info": {
-    "title": "Tuyển sinh 10 chuyên Tin Bắc Ninh 2025",
+    "title": "TS10 | 2025 - 2026 | Tỉnh / Thành phố Bắc Ninh",
     "category": "Tuyển sinh 10 Chuyên",
     "year": 2025,
     "organizer": "Bắc Ninh",
