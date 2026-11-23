@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Dict, List, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
@@ -9,7 +9,7 @@ from .. import config
 from ..auth import get_current_user, get_optional_user, has_role_access, hash_password, require_admin, verify_password
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import Contest, ContestParticipant, ContestProblem, Problem, Submission, User
+from ..models import Contest, ContestParticipant, ContestProblem, ContestViolation, Problem, Submission, User
 from ..schemas import (
     ContestCreate,
     ContestDetail,
@@ -215,10 +215,74 @@ def unlock_contest(
 def leave_contest(
     cid: int,
     reason: str = Query("Thoát toàn màn hình hoặc chuyển ứng dụng"),
+    payload: Optional[dict] = Body(default=None),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
     c = _get_contest(db, cid)
+    body = payload or {}
+    final_reason = str(body.get("reason") or reason or "Thoát toàn màn hình hoặc chuyển ứng dụng")[:250]
+    problem_id = body.get("problem_id")
+    language = body.get("language") or "cpp17"
+    source_code = body.get("source_code") or ""
+
+    sub_id: Optional[int] = None
+    if problem_id and isinstance(source_code, str) and source_code.strip():
+        p = db.get(Problem, int(problem_id))
+        if p:
+            verdict = "WA"
+            v_source = "auto_kick"
+            exec_ms = 0
+            passed = 0
+            total = len(p.test_cases or [])
+            score_val = None
+            subtask_json = None
+            if config.JUDGE_SERVER_URL:
+                try:
+                    import json as _json
+                    from .submissions import _call_docker_judge
+                    from ..subtask_service import evaluate_subtasks
+
+                    res = _call_docker_judge(p, language, source_code)
+                    verdict = res.get("verdict", "RTE")
+                    v_source = "server"
+                    exec_ms = int(res.get("execution_time_ms", 0))
+                    passed = int(res.get("passed_tests", 0))
+                    total = int(res.get("total_tests", total))
+                    test_results = res.get("test_results", []) or []
+                    score_val, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
+                    if breakdown:
+                        subtask_json = _json.dumps(breakdown, ensure_ascii=False)
+                except Exception:
+                    pass
+            sub = Submission(
+                user_id=user.id,
+                problem_id=p.id,
+                contest_id=c.id,
+                language=language,
+                source_code=source_code,
+                verdict=verdict,
+                verdict_source=v_source,
+                execution_time_ms=exec_ms,
+                passed_tests=passed,
+                total_tests=total,
+                score=score_val,
+                subtask_results=subtask_json,
+            )
+            db.add(sub)
+            db.flush()
+            sub_id = sub.id
+
+    violation = ContestViolation(
+        contest_id=c.id,
+        user_id=user.id,
+        reason=final_reason,
+        problem_id=int(problem_id) if problem_id else None,
+        submission_id=sub_id,
+        code_submitted=sub_id is not None,
+    )
+    db.add(violation)
+
     existing = db.scalar(
         select(ContestParticipant).where(
             ContestParticipant.contest_id == c.id,
@@ -227,20 +291,61 @@ def leave_contest(
     )
     if existing:
         db.delete(existing)
-        db.commit()
+    db.commit()
+
+    fields = [
+        {"name": "Người dùng", "value": format_user_label(user)},
+        {"name": "Lý do", "value": final_reason[:200]},
+    ]
+    if sub_id is not None:
+        fields.append({"name": "Nộp bài tự động", "value": f"Đã tự nộp bài đang dở (#{sub_id})"})
+
     notify_discord(
-        f"🚨 Bị thoát khỏi kỳ thi — {c.title}",
+        f"🚨 Vi phạm & Thoát khỏi kỳ thi — {c.title}",
         color=0xEF4444,
-        fields=[
-            {"name": "Người dùng", "value": format_user_label(user)},
-            {"name": "Lý do", "value": reason[:200]},
-        ],
+        fields=fields,
     )
-    return {"status": "ok", "message": "Đã thoát khỏi kỳ thi"}
+    return {"status": "ok", "message": "Đã thoát khỏi kỳ thi", "submission_id": sub_id}
+
+
+@router.get("/{cid}/violations")
+def list_contest_violations(
+    cid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    _get_contest(db, cid)
+    rows = db.scalars(
+        select(ContestViolation)
+        .options(joinedload(ContestViolation.user))
+        .where(ContestViolation.contest_id == cid)
+        .order_by(ContestViolation.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": v.id,
+            "user_id": v.user_id,
+            "username": v.user.username if v.user else "?",
+            "display_name": v.user.display_name if v.user else None,
+            "reason": v.reason,
+            "problem_id": v.problem_id,
+            "submission_id": v.submission_id,
+            "code_submitted": v.code_submitted,
+            "created_at": v.created_at,
+        }
+        for v in rows
+    ]
 
 
 @router.get("/{cid}/standings", response_model=Union[List[ContestStandingsRow], dict])
-def contest_standings(cid: int, db: Session = Depends(get_db)):
+def contest_standings(
+    cid: int,
+    db: Session = Depends(get_db),
+    current: Optional[User] = Depends(get_optional_user),
+):
+    c = _get_contest(db, cid)
+    if _status(c.start_time, c.end_time) == "active" and (not current or current.role != "admin"):
+        raise HTTPException(403, "Bảng xếp hạng tạm ẩn trong thời gian thi.")
     if not config.RANKING_ENABLED:
         return {
             "enabled": False,
@@ -310,7 +415,11 @@ def _compute_contest_standings(cid: int, db: Session) -> List[ContestStandingsRo
 
         if not p_stat.solved:
             p_stat.attempts += 1
-            pts = (s.passed_tests / s.total_tests) * max_points if s.total_tests > 0 else 0
+            if getattr(s, "score", None) is not None:
+                prob_max = float(getattr(s.problem, "points", 100.0) or 100.0)
+                pts = (float(s.score) / prob_max) * max_points if prob_max > 0 else 0
+            else:
+                pts = (s.passed_tests / s.total_tests) * max_points if s.total_tests > 0 else 0
             if pts > p_stat.score:
                 p_stat.score = round(pts, 1)
             if s.verdict == "AC":

@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -7,7 +8,7 @@ from sqlalchemy.orm import Session
 from ..auth import get_current_user, get_optional_user, require_admin
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import Comment, Problem, User
+from ..models import Comment, Contest, ContestParticipant, ContestProblem, Problem, User
 from ..moderation_service import moderate_content
 from ..notify_service import push_notification
 from ..schemas import CommentCreate, CommentOut
@@ -33,6 +34,7 @@ def _to_comment_out(c: Comment) -> CommentOut:
 @router.get("/api/problems/{problem_id}/comments", response_model=List[CommentOut])
 def list_problem_comments(
     problem_id: int,
+    contest_id: Optional[int] = None,
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_optional_user),
 ):
@@ -40,6 +42,27 @@ def list_problem_comments(
     prob = db.get(Problem, problem_id)
     if not prob:
         raise HTTPException(404, "Không tìm thấy bài tập")
+
+    if not user or user.role != "admin":
+        now = datetime.utcnow()
+        if contest_id is not None:
+            c = db.get(Contest, contest_id)
+            if c and c.start_time <= now <= c.end_time:
+                return []
+        if user is not None:
+            active_in_contest = db.scalar(
+                select(Contest.id)
+                .join(ContestParticipant, ContestParticipant.contest_id == Contest.id)
+                .join(ContestProblem, ContestProblem.contest_id == Contest.id)
+                .where(
+                    ContestParticipant.user_id == user.id,
+                    ContestProblem.problem_id == problem_id,
+                    Contest.start_time <= now,
+                    Contest.end_time >= now,
+                )
+            )
+            if active_in_contest:
+                return []
 
     stmt = select(Comment).where(Comment.problem_id == problem_id)
     if user is None:

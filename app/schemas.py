@@ -154,6 +154,7 @@ class TestCaseBase(BaseModel):
     expected_output: str = ""
     is_sample: bool = False
     order_index: int = 0
+    subtask: Optional[int] = None
 
 
 class TestCaseCreate(TestCaseBase):
@@ -184,6 +185,7 @@ class ProblemBase(BaseModel):
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
     sample_input: str = ""
     sample_output: str = ""
+    subtask_config: Optional[str] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -231,6 +233,7 @@ class ProblemUpdate(BaseModel):
     io_filename: Optional[str] = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]*$")
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
+    subtask_config: Optional[str] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -420,6 +423,8 @@ class SubmissionOut(ORM):
     execution_time_ms: int
     passed_tests: int
     total_tests: int
+    score: Optional[float] = None
+    subtask_results: Optional[str] = None
     created_at: datetime
 
 
@@ -430,6 +435,7 @@ class SubmissionDetail(SubmissionOut):
 class SubmissionJudgeOut(SubmissionOut):
     compile_output: str = ""
     test_results: List[dict] = []
+    subtask_breakdown: List[dict] = []
 
 
 class LeaderboardRow(BaseModel):
@@ -454,11 +460,13 @@ class GeneratedTestCase(BaseModel):
     expected_output: str
     is_sample: bool = False
     note: Optional[str] = None
+    subtask: Optional[int] = None
 
 
 class GenerateTestsResponse(BaseModel):
     count: int
     tests: List[GeneratedTestCase]
+    subtasks: List[dict] = []
 
 
 # ==========================================

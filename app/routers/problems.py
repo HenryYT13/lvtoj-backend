@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import os
 import random
 import tempfile
@@ -19,6 +20,7 @@ from ..auth import (
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, Submission, TestCase, User
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
+from ..subtask_service import compute_subtask_assignments, parse_subtasks_from_statement
 from ..testgen_service import generate_tests_with_groq
 from ..schemas import (
     BulkProblemCreateRequest,
@@ -344,8 +346,18 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
                 data["statement_md_en"] = s_en
         except Exception:
             pass
+    if not data.get("subtask_config") and data.get("statement_md"):
+        parsed_subs = parse_subtasks_from_statement(data["statement_md"])
+        if parsed_subs:
+            data["subtask_config"] = json.dumps(parsed_subs, ensure_ascii=False)
     p = Problem(**data)
-    p.test_cases = [TestCase(**tc.model_dump()) for tc in body.test_cases]
+    tcs = [TestCase(**tc.model_dump()) for tc in body.test_cases]
+    if data.get("subtask_config") and tcs and all(tc.subtask is None for tc in tcs):
+        subs = json.loads(data["subtask_config"])
+        assigns = compute_subtask_assignments(len(tcs), subs)
+        for tc, sid in zip(tcs, assigns):
+            tc.subtask = sid
+    p.test_cases = tcs
     db.add(p)
     db.commit()
     db.refresh(p)
@@ -458,12 +470,23 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
             except Exception:
                 pass
 
+        if not data.get("subtask_config") and data.get("statement_md"):
+            parsed_subs = parse_subtasks_from_statement(data["statement_md"])
+            if parsed_subs:
+                data["subtask_config"] = json.dumps(parsed_subs, ensure_ascii=False)
+
         # Always create a new problem with a new ID without overwriting existing problems
         p = Problem(**data)
         db.add(p)
         db.flush()
 
-        p.test_cases = [TestCase(problem_id=p.id, **tc.model_dump()) for tc in item.test_cases]
+        tcs = [TestCase(problem_id=p.id, **tc.model_dump()) for tc in item.test_cases]
+        if data.get("subtask_config") and tcs and all(tc.subtask is None for tc in tcs):
+            subs = json.loads(data["subtask_config"])
+            assigns = compute_subtask_assignments(len(tcs), subs)
+            for tc, sid in zip(tcs, assigns):
+                tc.subtask = sid
+        p.test_cases = tcs
         db.commit()
         results.append({"id": p.id, "code": p.code, "title": p.title, "test_count": len(p.test_cases)})
     return results
@@ -524,9 +547,16 @@ async def generate_tests_for_problem(
             api_key=req.api_key or None,
         )
         final_tests = tests
+        subtasks = parse_subtasks_from_statement(req.statement_md)
+        if subtasks and final_tests:
+            assigns = compute_subtask_assignments(len(final_tests), subtasks)
+            for idx, t in enumerate(final_tests):
+                if isinstance(t, dict) and t.get("subtask") is None:
+                    t["subtask"] = assigns[idx] if idx < len(assigns) else 1
         return {
             "count": len(final_tests),
             "tests": final_tests,
+            "subtasks": subtasks,
         }
     except ValueError as e:
         raise HTTPException(400, str(e))

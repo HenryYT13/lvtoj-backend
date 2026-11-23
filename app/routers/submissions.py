@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import urllib.error
 import urllib.request
@@ -18,8 +19,9 @@ from ..auth import (
 )
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import Problem, Submission, User
+from ..models import Contest, Problem, Submission, User
 from ..notify_service import push_notification
+from ..subtask_service import evaluate_subtasks
 from ..schemas import (
     SubmissionCreate,
     SubmissionDetail,
@@ -53,6 +55,8 @@ def _out(s: Submission, detail: bool = False):
         execution_time_ms=s.execution_time_ms,
         passed_tests=s.passed_tests,
         total_tests=s.total_tests,
+        score=getattr(s, "score", None),
+        subtask_results=getattr(s, "subtask_results", None),
         created_at=s.created_at,
     )
     if detail:
@@ -117,10 +121,11 @@ _VERDICT_COLORS = {
 
 def _notify_submission(db: Session, user: User, p: Problem, s: Submission) -> None:
     icon = "✅" if s.verdict == "AC" else "❌"
+    score_txt = f" • {s.score:g}đ" if getattr(s, "score", None) is not None else ""
     push_notification(
         db,
         user.id,
-        f"{icon} [{p.code}] {s.verdict} ({s.passed_tests}/{s.total_tests} test)",
+        f"{icon} [{p.code}] {s.verdict} ({s.passed_tests}/{s.total_tests} test{score_txt})",
         f"Bài \"{p.title}\" ({s.language}) — {s.execution_time_ms} ms",
         kind="submission",
         link=f"/submissions/{s.id}",
@@ -203,6 +208,8 @@ def judge_and_create_submission(
     _check_access(db, p, user, body.contest_id)
 
     res = _call_docker_judge(p, body.language, body.source_code)
+    test_results = res.get("test_results", []) or []
+    score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
     s = Submission(
         user_id=user.id,
         problem_id=p.id,
@@ -214,6 +221,8 @@ def judge_and_create_submission(
         execution_time_ms=int(res.get("execution_time_ms", 0)),
         passed_tests=int(res.get("passed_tests", 0)),
         total_tests=int(res.get("total_tests", len(p.test_cases or []))),
+        score=score,
+        subtask_results=json.dumps(breakdown, ensure_ascii=False) if breakdown else None,
     )
     db.add(s)
     db.commit()
@@ -224,7 +233,8 @@ def judge_and_create_submission(
     return SubmissionJudgeOut(
         **out_dict,
         compile_output=res.get("compile_output", "") or "",
-        test_results=res.get("test_results", []) or [],
+        test_results=test_results,
+        subtask_breakdown=breakdown,
     )
 
 
@@ -243,6 +253,8 @@ def create_submission(
     # Khi Docker Judge Server được bật, KHÔNG chấp nhận verdict tự báo từ client (chống fake AC qua curl)
     if config.JUDGE_SERVER_URL:
         res = _call_docker_judge(p, body.language, body.source_code)
+        test_results = res.get("test_results", []) or []
+        score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
         s = Submission(
             user_id=user.id,
             problem_id=p.id,
@@ -254,6 +266,8 @@ def create_submission(
             execution_time_ms=int(res.get("execution_time_ms", 0)),
             passed_tests=int(res.get("passed_tests", 0)),
             total_tests=int(res.get("total_tests", len(p.test_cases or []))),
+            score=score,
+            subtask_results=json.dumps(breakdown, ensure_ascii=False) if breakdown else None,
         )
         db.add(s)
         db.commit()
@@ -319,6 +333,11 @@ def list_submissions(
     if problem_id:
         stmt = stmt.where(Submission.problem_id == problem_id)
     if contest_id:
+        c = db.get(Contest, contest_id)
+        if c and (c.start_time <= datetime.utcnow() <= c.end_time) and (not current or current.role != "admin"):
+            if not current:
+                return []
+            user_id = current.id
         stmt = stmt.where(Submission.contest_id == contest_id)
     if verdict and verdict != "ALL":
         stmt = stmt.where(Submission.verdict == verdict)

@@ -48,6 +48,7 @@ class Problem(Base):
     io_filename: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     sample_input: Mapped[str] = mapped_column(Text, default="")
     sample_output: Mapped[str] = mapped_column(Text, default="")
+    subtask_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -66,6 +67,7 @@ class TestCase(Base):
     expected_output: Mapped[str] = mapped_column(Text, default="")
     is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
     order_index: Mapped[int] = mapped_column(Integer, default=0)
+    subtask: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
 
     problem: Mapped[Problem] = relationship(back_populates="test_cases")
 
@@ -131,6 +133,8 @@ class Submission(Base):
     execution_time_ms: Mapped[int] = mapped_column(Integer, default=0)
     passed_tests: Mapped[int] = mapped_column(Integer, default=0)
     total_tests: Mapped[int] = mapped_column(Integer, default=0)
+    score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    subtask_results: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     user: Mapped[User] = relationship()
@@ -207,6 +211,21 @@ class Notification(Base):
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
+    user: Mapped[User] = relationship()
+
+
+class ContestViolation(Base):
+    __tablename__ = "contest_violations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("contests.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    problem_id: Mapped[Optional[int]] = mapped_column(ForeignKey("problems.id", ondelete="SET NULL"), nullable=True)
+    submission_id: Mapped[Optional[int]] = mapped_column(ForeignKey("submissions.id", ondelete="SET NULL"), nullable=True)
+    code_submitted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    contest: Mapped[Contest] = relationship()
     user: Mapped[User] = relationship()
 
 

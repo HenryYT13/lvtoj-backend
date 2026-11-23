@@ -28,6 +28,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN title_en VARCHAR(200)"))
         if "statement_md_en" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN statement_md_en TEXT"))
+        if "subtask_config" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN subtask_config TEXT"))
         # Allow duplicate problem codes distinguished by id
         idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
         for idx_row in idxs:
@@ -45,9 +47,22 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE submissions ADD COLUMN contest_id INTEGER"))
         if "verdict_source" not in cols:
             conn.execute(text("ALTER TABLE submissions ADD COLUMN verdict_source VARCHAR(16) DEFAULT 'client'"))
+        if "score" not in cols:
+            conn.execute(text("ALTER TABLE submissions ADD COLUMN score FLOAT"))
+        if "subtask_results" not in cols:
+            conn.execute(text("ALTER TABLE submissions ADD COLUMN subtask_results TEXT"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] submissions: {e}")
+
+    # 2b. Check test_cases columns
+    try:
+        cols = [row[1] for row in conn.execute(text("PRAGMA table_info(test_cases)")).fetchall()]
+        if "subtask" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN subtask INTEGER"))
+        conn.commit()
+    except Exception as e:
+        print(f"[migration warning] test_cases: {e}")
 
     # 3. Check users columns
     try:
