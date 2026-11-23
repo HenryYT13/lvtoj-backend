@@ -308,6 +308,23 @@ def leave_contest(
     return {"status": "ok", "message": "Đã thoát khỏi kỳ thi", "submission_id": sub_id}
 
 
+@router.post("/{cid}/rejudge")
+def rejudge_contest(
+    cid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    from .submissions import start_rejudge_batch
+
+    if not config.JUDGE_SERVER_URL:
+        raise HTTPException(501, "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.")
+    c = _get_contest(db, cid)
+    sub_ids = list(db.scalars(select(Submission.id).where(Submission.contest_id == c.id).order_by(Submission.id.asc())).all())
+    if sub_ids:
+        start_rejudge_batch(sub_ids)
+    return {"status": "started", "total": len(sub_ids)}
+
+
 @router.get("/{cid}/violations")
 def list_contest_violations(
     cid: int,

@@ -387,3 +387,56 @@ def delete_submission(
     db.delete(s)
     db.commit()
     return Response(status_code=204)
+
+
+def _rejudge_submission_obj(db: Session, s: Submission) -> bool:
+    p = s.problem or db.get(Problem, s.problem_id)
+    if not p:
+        return False
+    res = _call_docker_judge(p, s.language, s.source_code)
+    test_results = res.get("test_results", []) or []
+    score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
+    s.verdict = res.get("verdict", "RTE")
+    s.verdict_source = "server"
+    s.execution_time_ms = int(res.get("execution_time_ms", 0))
+    s.passed_tests = int(res.get("passed_tests", 0))
+    s.total_tests = int(res.get("total_tests", len(p.test_cases or [])))
+    s.score = score
+    s.subtask_results = json.dumps(breakdown, ensure_ascii=False) if breakdown else None
+    db.commit()
+    db.refresh(s)
+    return True
+
+
+def start_rejudge_batch(submission_ids: List[int]) -> None:
+    import threading
+    from ..database import SessionLocal
+
+    def _worker() -> None:
+        db = SessionLocal()
+        try:
+            for sid in submission_ids:
+                s = db.get(Submission, sid)
+                if not s:
+                    continue
+                try:
+                    _rejudge_submission_obj(db, s)
+                except Exception:
+                    pass
+        finally:
+            db.close()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+@router.post("/{sid}/rejudge", response_model=SubmissionOut)
+def rejudge_submission(
+    sid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    s = db.get(Submission, sid)
+    if not s:
+        raise HTTPException(404, "Submission not found")
+    _rejudge_submission_obj(db, s)
+    return _out(s)

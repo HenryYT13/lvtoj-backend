@@ -106,6 +106,9 @@ class UserProfileOut(BaseModel):
     solved_problems: List[UserSolvedProblem] = []
     topic_stats: List[dict] = []
     difficulty_stats: dict = {}
+    current_streak: int = 0
+    longest_streak: int = 0
+    activity_heatmap: List[dict] = []
 
 
 class UserPublicListItem(BaseModel):

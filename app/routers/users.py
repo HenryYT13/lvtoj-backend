@@ -134,6 +134,49 @@ def get_user_profile(
 
     topic_stats = sorted(tag_map.values(), key=lambda x: (-x["solved"], -x["total"], x["tag"]))[:16]
 
+    # Compute Streak & 365-day Activity Heatmap (UTC+7)
+    day_counts = {}
+    ac_days = set()
+    for s in subs:
+        if not s.created_at:
+            continue
+        local_day = (s.created_at + timedelta(hours=7)).date()
+        d_str = local_day.isoformat()
+        if d_str not in day_counts:
+            day_counts[d_str] = {"date": d_str, "count": 0, "ac": 0}
+        day_counts[d_str]["count"] += 1
+        if s.verdict == "AC":
+            day_counts[d_str]["ac"] += 1
+            ac_days.add(local_day)
+
+    today_vn = (datetime.utcnow() + timedelta(hours=7)).date()
+    current_streak = 0
+    check_day = today_vn if today_vn in ac_days else (today_vn - timedelta(days=1))
+    while check_day in ac_days:
+        current_streak += 1
+        check_day -= timedelta(days=1)
+
+    longest_streak = 0
+    if ac_days:
+        sorted_days = sorted(ac_days)
+        run = 1
+        longest_streak = 1
+        for i in range(1, len(sorted_days)):
+            if (sorted_days[i] - sorted_days[i - 1]).days == 1:
+                run += 1
+                if run > longest_streak:
+                    longest_streak = run
+            else:
+                run = 1
+
+    start_heat = today_vn - timedelta(days=181)  # ~26 weeks (6 months)
+    activity_heatmap = []
+    for offset in range(182):
+        d = start_heat + timedelta(days=offset)
+        ds = d.isoformat()
+        entry = day_counts.get(ds) or {"date": ds, "count": 0, "ac": 0}
+        activity_heatmap.append(entry)
+
     can_see_pending = viewer is not None and (viewer.id == u.id or viewer.role == "admin")
     return UserProfileOut(
         id=u.id,
@@ -152,6 +195,9 @@ def get_user_profile(
         solved_problems=solved_problems,
         topic_stats=topic_stats,
         difficulty_stats=diff_stats,
+        current_streak=current_streak,
+        longest_streak=longest_streak,
+        activity_heatmap=activity_heatmap,
     )
 
 
