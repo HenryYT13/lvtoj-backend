@@ -325,6 +325,205 @@ def rejudge_contest(
     return {"status": "started", "total": len(sub_ids)}
 
 
+@router.get("/{cid}/export")
+def export_contest_scores(
+    cid: int,
+    format: str = Query("xlsx", pattern="^(xlsx|csv)$"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Export contest scores to Excel (.xlsx with 1 sheet per problem) or CSV (UTF-8 BOM)."""
+    import csv
+    import io
+    import json as _json
+    import re as _re
+
+    c = _get_contest(db, cid)
+    problems = list(c.problems)
+
+    subs = db.scalars(
+        select(Submission)
+        .options(joinedload(Submission.user), joinedload(Submission.problem))
+        .where(Submission.contest_id == c.id)
+        .order_by(Submission.created_at.asc())
+    ).all()
+
+    participants = db.scalars(
+        select(ContestParticipant).options(joinedload(ContestParticipant.user)).where(ContestParticipant.contest_id == c.id)
+    ).all()
+
+    users_map = {}
+    for pt in participants:
+        if pt.user:
+            users_map[pt.user_id] = pt.user
+    for s in subs:
+        if s.user:
+            users_map[s.user_id] = s.user
+
+    # Track best submission & attempt count per (user_id, problem_id)
+    best_sub = {}
+    attempts = {}
+    cp_points = {cp.problem_id: float(cp.points) for cp in problems}
+
+    for s in subs:
+        key = (s.user_id, s.problem_id)
+        attempts[key] = attempts.get(key, 0) + 1
+        max_pts = cp_points.get(s.problem_id, 100.0)
+        if getattr(s, "score", None) is not None:
+            prob_max = float(getattr(s.problem, "points", 100.0) or 100.0)
+            pts = (float(s.score) / prob_max) * max_pts if prob_max > 0 else 0.0
+        else:
+            pts = (s.passed_tests / s.total_tests) * max_pts if s.total_tests > 0 else 0.0
+        pts = round(pts, 2)
+
+        prev = best_sub.get(key)
+        if prev is None or (pts, s.passed_tests) > (prev["pts"], prev["sub"].passed_tests):
+            best_sub[key] = {"pts": pts, "sub": s}
+
+    def _subtask_text(s: Optional[Submission]) -> str:
+        if not s or not getattr(s, "subtask_results", None):
+            return ""
+        try:
+            arr = _json.loads(s.subtask_results)
+            return "; ".join(
+                f"{st.get('name', 'S')}: {st.get('passed', 0)}/{st.get('total', 0)} ({st.get('earned_points', 0)}đ)"
+                for st in arr
+            )
+        except Exception:
+            return ""
+
+    safe_code = _re.sub(r"[^A-Za-z0-9_-]", "_", c.code or f"contest_{c.id}")
+
+    if format == "csv":
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow([
+            "STT Bài", "Mã bài", "Tên bài", "Username", "Họ và tên",
+            "Điểm đạt", "Điểm tối đa", "Số test đúng", "Tổng số test",
+            "Trạng thái", "Thời gian (ms)", "Số lần nộp", "Chi tiết Subtask",
+        ])
+        for p_idx, cp in enumerate(problems, 1):
+            p = cp.problem
+            tc_total = len(p.test_cases or [])
+            rows_for_prob = []
+            for uid, u in users_map.items():
+                rec = best_sub.get((uid, p.id))
+                s = rec["sub"] if rec else None
+                pts = rec["pts"] if rec else 0.0
+                passed = s.passed_tests if s else 0
+                tot = s.total_tests if s and s.total_tests > 0 else tc_total
+                rows_for_prob.append((
+                    -pts, -passed, u.username.lower(),
+                    [
+                        p_idx, p.code, p.title, u.username, u.display_name or "",
+                        pts, cp.points, passed, tot,
+                        s.verdict if s else "Chưa nộp",
+                        s.execution_time_ms if s else 0,
+                        attempts.get((uid, p.id), 0),
+                        _subtask_text(s),
+                    ],
+                ))
+            rows_for_prob.sort(key=lambda x: (x[0], x[1], x[2]))
+            for item in rows_for_prob:
+                writer.writerow(item[3])
+
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_code}-scores.csv"'},
+        )
+
+    # Excel (.xlsx) with Summary sheet + 1 sheet per problem
+    import openpyxl
+    from openpyxl.styles import Font
+
+    wb = openpyxl.Workbook()
+    ws_sum = wb.active
+    ws_sum.title = "Tổng hợp"
+
+    sum_headers = ["Hạng", "Username", "Họ và tên", "Số bài AC", "Tổng điểm"]
+    for cp in problems:
+        sum_headers.extend([f"{cp.problem.code} (Điểm)", f"{cp.problem.code} (Test đúng)"])
+    ws_sum.append(sum_headers)
+    for cell in ws_sum[1]:
+        cell.font = Font(bold=True)
+
+    summary_rows = []
+    for uid, u in users_map.items():
+        tot_pts = 0.0
+        ac_cnt = 0
+        per_prob_cols = []
+        for cp in problems:
+            p = cp.problem
+            tc_total = len(p.test_cases or [])
+            rec = best_sub.get((uid, p.id))
+            s = rec["sub"] if rec else None
+            pts = rec["pts"] if rec else 0.0
+            tot_pts += pts
+            if s and s.verdict == "AC":
+                ac_cnt += 1
+            passed = s.passed_tests if s else 0
+            tot = s.total_tests if s and s.total_tests > 0 else tc_total
+            per_prob_cols.extend([pts, f"{passed}/{tot}"])
+        summary_rows.append((-round(tot_pts, 2), -ac_cnt, u.username.lower(), [u.username, u.display_name or "", ac_cnt, round(tot_pts, 2), *per_prob_cols]))
+
+    summary_rows.sort(key=lambda x: (x[0], x[1], x[2]))
+    for rank, item in enumerate(summary_rows, 1):
+        ws_sum.append([rank, *item[3]])
+
+    used_titles = {"Tổng hợp"}
+    for p_idx, cp in enumerate(problems, 1):
+        p = cp.problem
+        raw_title = _re.sub(r"[:\\/?*\[\]]", "_", f"{p_idx}_{p.code}")[:31]
+        sheet_title = raw_title
+        suffix = 2
+        while sheet_title in used_titles:
+            sheet_title = f"{raw_title[:28]}_{suffix}"
+            suffix += 1
+        used_titles.add(sheet_title)
+
+        ws = wb.create_sheet(title=sheet_title)
+        ws.append([
+            "STT", "Username", "Họ và tên", "Điểm đạt", "Điểm tối đa",
+            "Số test đúng", "Tổng số test", "Kết quả", "Thời gian (ms)",
+            "Số lần nộp", "Chi tiết Subtask",
+        ])
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+
+        tc_total = len(p.test_cases or [])
+        prob_rows = []
+        for uid, u in users_map.items():
+            rec = best_sub.get((uid, p.id))
+            s = rec["sub"] if rec else None
+            pts = rec["pts"] if rec else 0.0
+            passed = s.passed_tests if s else 0
+            tot = s.total_tests if s and s.total_tests > 0 else tc_total
+            prob_rows.append((
+                -pts, -passed, u.username.lower(),
+                [
+                    u.username, u.display_name or "", pts, cp.points,
+                    passed, tot, s.verdict if s else "Chưa nộp",
+                    s.execution_time_ms if s else 0,
+                    attempts.get((uid, p.id), 0),
+                    _subtask_text(s),
+                ],
+            ))
+        prob_rows.sort(key=lambda x: (x[0], x[1], x[2]))
+        for idx, item in enumerate(prob_rows, 1):
+            ws.append([idx, *item[3]])
+
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    out_buf.seek(0)
+    return Response(
+        content=out_buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe_code}-scores.xlsx"'},
+    )
+
+
 @router.get("/{cid}/violations")
 def list_contest_violations(
     cid: int,
