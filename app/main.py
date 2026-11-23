@@ -189,9 +189,23 @@ def health():
 @app.get("/api/status")
 def system_status():
     import time
-    import httpx
+    import urllib.request
+    import urllib.error
     from .config import settings
     from .database import SessionLocal
+
+    class _R:
+        def __init__(self, c):
+            self.status_code = c
+
+    class httpx:  # tiny stdlib shim
+        @staticmethod
+        def get(url, timeout=3.0):
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as r:
+                    return _R(r.status)
+            except urllib.error.HTTPError as e:
+                return _R(e.code)
 
     services = [
         {"name": "Backend API", "status": "ok", "latency_ms": 0, "detail": "FastAPI đang hoạt động"}
