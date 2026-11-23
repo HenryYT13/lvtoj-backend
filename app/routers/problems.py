@@ -108,9 +108,36 @@ def _check_access(db: Session, p: Problem, user: Optional[User], contest_id: Opt
     raise HTTPException(403, "Bài tập này đang ở chế độ riêng tư (chỉ mở trong kỳ thi)")
 
 
-def _to_out(p: Problem) -> ProblemOut:
+def _can_see_editorial(db: Session, p: Problem, user: Optional[User], contest_id: Optional[int] = None) -> bool:
+    if not getattr(p, "editorial_md", None):
+        return False
+    if user and user.role == "admin":
+        return True
+    if user:
+        ac = db.scalar(
+            select(Submission.id).where(
+                Submission.user_id == user.id,
+                Submission.problem_id == p.id,
+                Submission.verdict == "AC",
+            )
+        )
+        if ac is not None:
+            return True
+    if contest_id is not None:
+        c = db.get(Contest, contest_id)
+        if c and c.end_time < datetime.utcnow():
+            return True
+    return False
+
+
+def _to_out(p: Problem, can_see_editorial: bool = True) -> ProblemOut:
     out = ProblemOut.model_validate(p)
     out.samples = [TestCaseOut.model_validate(t) for t in p.test_cases if t.is_sample]
+    if getattr(p, "editorial_md", None) and not can_see_editorial:
+        out.editorial_md = None
+        out.editorial_locked = True
+    else:
+        out.editorial_locked = False
     return out
 
 
@@ -299,7 +326,7 @@ def get_problem(
     p = _get(db, pid)
     _check_access(db, p, user, contest_id)
     _maybe_translate_en(db, p, lang)
-    return _to_out(p)
+    return _to_out(p, can_see_editorial=_can_see_editorial(db, p, user, contest_id))
 
 
 @router.get("/by-code/{code}", response_model=ProblemOut)
@@ -315,7 +342,7 @@ def get_problem_by_code(
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, contest_id)
     _maybe_translate_en(db, p, lang)
-    return _to_out(p)
+    return _to_out(p, can_see_editorial=_can_see_editorial(db, p, user, contest_id))
 
 
 @router.get("/{pid}/judge-tests", response_model=List[TestCaseOut])

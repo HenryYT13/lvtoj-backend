@@ -104,6 +104,8 @@ class UserProfileOut(BaseModel):
     total_submissions: int = 0
     ac_submissions: int = 0
     solved_problems: List[UserSolvedProblem] = []
+    topic_stats: List[dict] = []
+    difficulty_stats: dict = {}
 
 
 class UserPublicListItem(BaseModel):
@@ -186,6 +188,7 @@ class ProblemBase(BaseModel):
     sample_input: str = ""
     sample_output: str = ""
     subtask_config: Optional[str] = None
+    editorial_md: Optional[str] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -234,6 +237,7 @@ class ProblemUpdate(BaseModel):
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
     subtask_config: Optional[str] = None
+    editorial_md: Optional[str] = None
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -280,6 +284,7 @@ class ProblemOut(ORM, ProblemBase):
     id: int
     created_at: datetime
     samples: List[TestCaseOut] = []
+    editorial_locked: bool = False
 
 
 # ---- contests ----
@@ -608,5 +613,10 @@ class NotificationBroadcastRequest(BaseModel):
     link: Optional[str] = Field(default=None, max_length=255)
     target_role: Optional[str] = None  # None = all approved users, or specific team_role/role
     target_user_id: Optional[int] = None
+
+
+class PushSubscriptionIn(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+    keys: dict
 
 

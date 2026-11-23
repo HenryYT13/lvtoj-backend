@@ -30,6 +30,8 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN statement_md_en TEXT"))
         if "subtask_config" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN subtask_config TEXT"))
+        if "editorial_md" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN editorial_md TEXT"))
         # Allow duplicate problem codes distinguished by id
         idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
         for idx_row in idxs:

@@ -95,12 +95,44 @@ def get_user_profile(
     solved_pids = list({s.problem_id for s in subs if s.verdict == "AC"})
 
     solved_problems: List[UserSolvedProblem] = []
+    solved_set = set(solved_pids)
     if solved_pids:
         probs = db.scalars(select(Problem).where(Problem.id.in_(solved_pids)).order_by(Problem.code)).all()
         solved_problems = [
             UserSolvedProblem(id=p.id, code=p.code, title=p.title, difficulty=p.difficulty)
             for p in probs
         ]
+
+    # Compute topic & difficulty stats across accessible problems
+    prob_stmt = select(Problem).where(Problem.is_public == True)
+    if locked_pids and not can_view_locked:
+        prob_stmt = prob_stmt.where(Problem.id.notin_(locked_pids))
+    all_probs = db.scalars(prob_stmt).all()
+
+    diff_stats = {
+        "easy": {"solved": 0, "total": 0},
+        "medium": {"solved": 0, "total": 0},
+        "hard": {"solved": 0, "total": 0},
+    }
+    tag_map = {}
+    for p in all_probs:
+        d_key = p.difficulty if p.difficulty in diff_stats else "easy"
+        diff_stats[d_key]["total"] += 1
+        is_solved = p.id in solved_set
+        if is_solved:
+            diff_stats[d_key]["solved"] += 1
+        raw_tags = [t.strip() for t in (p.tags or "").split(",") if t.strip()]
+        for tg in raw_tags:
+            # Skip pure year tags like 2025, 2026
+            if tg.isdigit() and len(tg) == 4:
+                continue
+            if tg not in tag_map:
+                tag_map[tg] = {"tag": tg, "solved": 0, "total": 0}
+            tag_map[tg]["total"] += 1
+            if is_solved:
+                tag_map[tg]["solved"] += 1
+
+    topic_stats = sorted(tag_map.values(), key=lambda x: (-x["solved"], -x["total"], x["tag"]))[:16]
 
     can_see_pending = viewer is not None and (viewer.id == u.id or viewer.role == "admin")
     return UserProfileOut(
@@ -118,6 +150,8 @@ def get_user_profile(
         total_submissions=total_subs,
         ac_submissions=ac_subs,
         solved_problems=solved_problems,
+        topic_stats=topic_stats,
+        difficulty_stats=diff_stats,
     )
 
 

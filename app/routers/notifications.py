@@ -4,11 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from .. import config
 from ..auth import get_current_user, require_admin
 from ..database import get_db
-from ..models import Notification, User
+from ..models import Notification, PushSubscription, User
 from ..notify_service import broadcast_notification
-from ..schemas import NotificationBroadcastRequest, NotificationListOut, NotificationOut
+from ..schemas import NotificationBroadcastRequest, NotificationListOut, NotificationOut, PushSubscriptionIn
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
@@ -80,3 +81,55 @@ def admin_broadcast(
         target_user_id=body.target_user_id,
     )
     return {"status": "ok", "sent_count": sent}
+
+
+@router.get("/vapid-public-key")
+def get_vapid_public_key():
+    return {
+        "enabled": bool(config.VAPID_PUBLIC_KEY and config.VAPID_PRIVATE_KEY),
+        "public_key": config.VAPID_PUBLIC_KEY,
+    }
+
+
+@router.post("/subscribe")
+def subscribe_push(
+    body: PushSubscriptionIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    p256dh = str((body.keys or {}).get("p256dh") or "").strip()
+    auth_key = str((body.keys or {}).get("auth") or "").strip()
+    if not p256dh or not auth_key:
+        raise HTTPException(400, "Thiếu khóa p256dh hoặc auth")
+
+    existing = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == body.endpoint))
+    if existing:
+        existing.user_id = user.id
+        existing.p256dh = p256dh
+        existing.auth = auth_key
+    else:
+        db.add(
+            PushSubscription(
+                user_id=user.id,
+                endpoint=body.endpoint,
+                p256dh=p256dh,
+                auth=auth_key,
+            )
+        )
+    db.commit()
+    return {"status": "ok"}
+
+
+@router.post("/unsubscribe")
+def unsubscribe_push(
+    body: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    ep = str((body or {}).get("endpoint") or "").strip()
+    if ep:
+        sub = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == ep, PushSubscription.user_id == user.id))
+        if sub:
+            db.delete(sub)
+            db.commit()
+    return {"status": "ok"}

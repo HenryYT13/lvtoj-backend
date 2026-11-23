@@ -49,6 +49,7 @@ class Problem(Base):
     sample_input: Mapped[str] = mapped_column(Text, default="")
     sample_output: Mapped[str] = mapped_column(Text, default="")
     subtask_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    editorial_md: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -226,6 +227,18 @@ class ContestViolation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     contest: Mapped[Contest] = relationship()
+    user: Mapped[User] = relationship()
+
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    endpoint: Mapped[str] = mapped_column(Text, unique=True)
+    p256dh: Mapped[str] = mapped_column(String(255))
+    auth: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
     user: Mapped[User] = relationship()
 
 

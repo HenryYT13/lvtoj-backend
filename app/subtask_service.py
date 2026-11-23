@@ -182,7 +182,7 @@ def evaluate_subtasks(
         tot = len(items)
         passed = sum(1 for it in items if it.get("verdict") == "AC")
         all_passed = tot > 0 and passed == tot
-        earned = sub_max if all_passed else 0.0
+        earned = round(sub_max * (passed / tot), 2) if tot > 0 else 0.0
         total_score += earned
         breakdown.append({
             "id": sid,
