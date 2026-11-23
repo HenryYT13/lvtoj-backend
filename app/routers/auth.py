@@ -55,6 +55,7 @@ def register(body: UserCreate, db: Session = Depends(get_db)):
             {"name": "Người dùng", "value": format_user_label(user)},
             {"name": "Trạng thái", "value": "Chờ Admin duyệt"},
         ],
+        moderation=("approve_user", "reject_user", user.id),
     )
     return RegisterResponse(
         pending=True,
@@ -72,14 +73,6 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt. Vui lòng thử lại sau khi được duyệt.")
-    notify_discord(
-        "🔐 Đăng nhập",
-        color=0x38BDF8,
-        fields=[
-            {"name": "Người dùng", "value": format_user_label(user)},
-            {"name": "Vai trò", "value": user.team_role or user.role},
-        ],
-    )
     return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
 
 
@@ -173,14 +166,6 @@ def google_login(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
-    notify_discord(
-        "🔐 Đăng nhập (Google)",
-        color=0x38BDF8,
-        fields=[
-            {"name": "Người dùng", "value": format_user_label(user)},
-            {"name": "Vai trò", "value": user.team_role or user.role},
-        ],
-    )
     return Token(access_token=create_access_token(user), user=UserOut.model_validate(user))
 
 
@@ -231,6 +216,7 @@ def google_register(body: GoogleRegisterRequest, db: Session = Depends(get_db)):
             {"name": "Người dùng", "value": format_user_label(user)},
             {"name": "Trạng thái", "value": "Chờ Admin duyệt"},
         ],
+        moderation=("approve_user", "reject_user", user.id),
     )
     return RegisterResponse(
         pending=True,

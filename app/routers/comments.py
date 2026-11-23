@@ -91,6 +91,7 @@ def create_problem_comment(
             {"name": "Người dùng", "value": format_user_label(user)},
             {"name": "Trạng thái", "value": "Đã duyệt (Admin)" if comment.is_approved else "Chờ Admin duyệt"},
         ],
+        moderation=("approve_comment", "reject_comment", comment.id) if not comment.is_approved else None,
     )
 
     return _to_comment_out(comment)
