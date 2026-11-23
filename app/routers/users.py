@@ -313,7 +313,13 @@ def update_my_profile(
 ):
     if body.display_name is not None:
         dn = body.display_name.strip()
-        current.display_name = dn or None
+        if current.role == "admin":
+            current.display_name = dn or None
+            current.pending_display_name = None
+        elif (dn or None) != current.display_name:
+            current.pending_display_name = dn or None
+        else:
+            current.pending_display_name = None
 
     if body.public_favourites is not None:
         current.public_favourites = bool(body.public_favourites)
@@ -343,13 +349,17 @@ def approve_username_change(uid: int, db: Session = Depends(get_db), _: User = D
     u = db.get(User, uid)
     if not u:
         raise HTTPException(404, "User not found")
-    if not u.pending_username:
-        raise HTTPException(400, "Người dùng này không có yêu cầu đổi username nào")
-    existing = db.scalar(select(User).where(User.username == u.pending_username, User.id != u.id))
-    if existing:
-        raise HTTPException(400, f"Username '{u.pending_username}' đã được sử dụng")
-    u.username = u.pending_username
-    u.pending_username = None
+    if not u.pending_username and not u.pending_display_name:
+        raise HTTPException(400, "Người dùng này không có yêu cầu đổi tên nào")
+    if u.pending_username:
+        existing = db.scalar(select(User).where(User.username == u.pending_username, User.id != u.id))
+        if existing:
+            raise HTTPException(400, f"Username '{u.pending_username}' đã được sử dụng")
+        u.username = u.pending_username
+        u.pending_username = None
+    if u.pending_display_name:
+        u.display_name = u.pending_display_name
+        u.pending_display_name = None
     db.commit()
     db.refresh(u)
     push_notification(db, u.id, "✅ Tên đăng nhập đã được duyệt", f"Tên đăng nhập mới của bạn là {u.username}.", kind="approval", link="/profile")
@@ -362,6 +372,7 @@ def reject_username_change(uid: int, db: Session = Depends(get_db), _: User = De
     if not u:
         raise HTTPException(404, "User not found")
     u.pending_username = None
+    u.pending_display_name = None
     db.commit()
     db.refresh(u)
     push_notification(db, u.id, "❌ Yêu cầu đổi username bị từ chối", "Yêu cầu đổi tên đăng nhập của bạn không được Admin phê duyệt.", kind="approval", link="/profile")

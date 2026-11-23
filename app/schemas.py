@@ -25,6 +25,7 @@ class UserOut(ORM):
     username: str
     display_name: Optional[str] = None
     pending_username: Optional[str] = None
+    pending_display_name: Optional[str] = None
     role: str
     team_role: str = "Khác"
     is_approved: bool = True
@@ -95,6 +96,7 @@ class UserProfileOut(BaseModel):
     username: str
     display_name: Optional[str] = None
     pending_username: Optional[str] = None
+    pending_display_name: Optional[str] = None
     role: str
     team_role: str = "Khác"
     about_me: str = ""
