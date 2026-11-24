@@ -202,19 +202,28 @@ def get_user_profile(
         for b in user_badges
     ]
 
-    is_pub_fav = bool(getattr(u, "public_favourites", False))
     fav_problems: List[UserSolvedProblem] = []
-    if is_pub_fav or (viewer is not None and viewer.id == u.id):
-        fav_rows = db.scalars(
-            select(Problem)
-            .join(ProblemBookmark, ProblemBookmark.problem_id == Problem.id)
-            .where(ProblemBookmark.user_id == u.id)
-            .order_by(Problem.code)
-        ).all()
-        fav_problems = [
-            UserSolvedProblem(id=p.id, code=p.code, title=p.title, difficulty=p.difficulty)
-            for p in fav_rows
-        ]
+    fav_query = (
+        select(Problem, ProblemBookmark.is_public)
+        .join(ProblemBookmark, ProblemBookmark.problem_id == Problem.id)
+        .where(ProblemBookmark.user_id == u.id)
+        .order_by(Problem.code)
+    )
+    if viewer is None or viewer.id != u.id:
+        fav_query = fav_query.where(ProblemBookmark.is_public == True)
+
+    fav_results = db.execute(fav_query).all()
+    fav_problems = [
+        UserSolvedProblem(
+            id=p.id,
+            code=p.code,
+            title=p.title,
+            difficulty=p.difficulty,
+            is_public=bool(is_pub),
+        )
+        for p, is_pub in fav_results
+    ]
+    is_pub_fav = bool(getattr(u, "public_favourites", False)) or any(p.is_public for p in fav_problems)
 
     return UserProfileOut(
         id=u.id,
@@ -342,6 +351,25 @@ def update_my_profile(
     db.commit()
     db.refresh(current)
     return current
+
+
+@router.patch("/me/favourites/{problem_id}/public")
+def toggle_favourite_public(
+    problem_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    bm = db.scalar(
+        select(ProblemBookmark).where(
+            ProblemBookmark.user_id == user.id,
+            ProblemBookmark.problem_id == problem_id,
+        )
+    )
+    if not bm:
+        raise HTTPException(status_code=404, detail="Bài tập chưa được lưu vào danh sách yêu thích")
+    bm.is_public = not bool(getattr(bm, "is_public", False))
+    db.commit()
+    return {"status": "ok", "problem_id": problem_id, "is_public": bm.is_public}
 
 
 @router.post("/{uid}/approve-username", response_model=UserOut)

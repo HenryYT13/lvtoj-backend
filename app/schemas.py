@@ -89,6 +89,7 @@ class UserSolvedProblem(BaseModel):
     code: str
     title: str
     difficulty: str
+    is_public: Optional[bool] = False
 
 
 class UserProfileOut(BaseModel):

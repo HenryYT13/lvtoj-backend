@@ -153,6 +153,15 @@ with engine.connect() as conn:
     except Exception as e:
         print(f"[migration warning] comments: {e}")
 
+    # 5b. Check problem_bookmarks.is_public
+    try:
+        cols_bm = [row[1] for row in conn.execute(text("PRAGMA table_info(problem_bookmarks)")).fetchall()]
+        if "is_public" not in cols_bm:
+            conn.execute(text("ALTER TABLE problem_bookmarks ADD COLUMN is_public BOOLEAN DEFAULT 0"))
+            conn.commit()
+    except Exception as e:
+        print(f"[migration warning] problem_bookmarks.is_public: {e}")
+
     # 6. Normalize exam titles according to: '<Round> | <SchoolYear> | Tỉnh / Thành phố <Province>'
     try:
         round_map = {
