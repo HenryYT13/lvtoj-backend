@@ -806,33 +806,92 @@ def generate_subtask_ai_hint(
         "3. Trả lời ngắn gọn bằng tiếng Việt (tối đa 4-5 gạch đầu dòng), có thể dùng LaTeX $...$ cho công thức."
     )
 
-    payload = json.dumps({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": "Bạn là huấn luyện viên tin học giỏi, chỉ đưa gợi ý theo từng subtask, không bao giờ viết code lời giải."},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.4,
-        "max_tokens": 500,
-    }).encode("utf-8")
+    groq_keys = [k.strip() for k in (getattr(config, "GROQ_API_KEY", "") or "").split(",") if k.strip()]
+    models_to_try = [
+        getattr(config, "GROQ_MODEL", "qwen/qwen3.8-27b") or "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+    ]
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "LVTOJ-Hint/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            hint_text = data["choices"][0]["message"]["content"].strip()
-            return {"subtask": target_sub, "hint": hint_text}
-    except Exception as e:
-        raise HTTPException(502, f"Không thể tạo AI Hint lúc này: {e}")
+    hint_text = None
+    last_err = None
+
+    # Try Groq API keys with rotation and browser User-Agent
+    for key in groq_keys:
+        for model in models_to_try:
+            try:
+                payload = json.dumps({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": "Bạn là huấn luyện viên tin học giỏi, chỉ đưa gợi ý theo từng subtask, không bao giờ viết code lời giải."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.4,
+                    "max_tokens": 600,
+                }).encode("utf-8")
+
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {key}",
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    msg = data["choices"][0]["message"].get("content") or ""
+                    if msg.strip():
+                        hint_text = msg.strip()
+                        break
+            except Exception as e:
+                last_err = e
+                continue
+        if hint_text:
+            break
+
+    # If Groq didn't work, try DEEPSEEK_API_KEY (Anthropic messages format or OpenAI chat format)
+    if not hint_text and getattr(config, "DEEPSEEK_API_KEY", ""):
+        ds_keys = [k.strip() for k in config.DEEPSEEK_API_KEY.split(",") if k.strip()]
+        for ds_key in ds_keys:
+            try:
+                ds_base = (getattr(config, "DEEPSEEK_BASE_URL", "") or "https://1gw.gwai.cloud/v1").rstrip("/")
+                ds_url = ds_base + "/messages"
+                ds_payload = json.dumps({
+                    "model": getattr(config, "DEEPSEEK_MODEL", "deepseek-v4.1-flash") or "deepseek-v4.1-flash",
+                    "max_tokens": 1024,
+                    "system": "Bạn là huấn luyện viên tin học giỏi, chỉ đưa gợi ý theo từng subtask, không bao giờ viết code lời giải.",
+                    "messages": [{"role": "user", "content": prompt}],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    ds_url,
+                    data=ds_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": ds_key,
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    for it in data.get("content", []):
+                        if it.get("type") == "text":
+                            hint_text = it.get("text", "").strip()
+                            break
+                    if hint_text:
+                        break
+            except Exception as e:
+                last_err = e
+                continue
+
+    if not hint_text:
+        raise HTTPException(502, f"Không thể tạo AI Hint lúc này: {last_err or 'Không có API key nào hoạt động'}")
+
+    return {"subtask": target_sub, "hint": hint_text}
 
 
 @router.get("/{pid}/export-docx")
