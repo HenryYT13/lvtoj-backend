@@ -65,6 +65,31 @@ def mark_all_read(
     return {"status": "ok"}
 
 
+@router.delete("/{nid}")
+def delete_notification(
+    nid: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    n = db.get(Notification, nid)
+    if not n or (n.user_id != user.id and user.role != "admin"):
+        raise HTTPException(404, "Không tìm thấy thông báo")
+    db.delete(n)
+    db.commit()
+    return {"status": "ok"}
+
+
+@router.delete("")
+def delete_all_notifications(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    from sqlalchemy import delete
+    db.execute(delete(Notification).where(Notification.user_id == user.id))
+    db.commit()
+    return {"status": "ok"}
+
+
 @router.post("/broadcast")
 def admin_broadcast(
     body: NotificationBroadcastRequest,
