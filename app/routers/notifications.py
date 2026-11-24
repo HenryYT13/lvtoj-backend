@@ -79,15 +79,31 @@ def delete_notification(
     return {"status": "ok"}
 
 
+@router.delete("/admin/clear-all")
+def admin_clear_all_notifications(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Admin deletes all notifications across the whole system for ALL users."""
+    notifications = db.scalars(select(Notification)).all()
+    count = len(notifications)
+    for n in notifications:
+        db.delete(n)
+    db.commit()
+    return {"status": "ok", "deleted_count": count}
+
+
 @router.delete("")
 def delete_all_notifications(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    from sqlalchemy import delete
-    db.execute(delete(Notification).where(Notification.user_id == user.id))
+    notifications = db.scalars(select(Notification).where(Notification.user_id == user.id)).all()
+    count = len(notifications)
+    for n in notifications:
+        db.delete(n)
     db.commit()
-    return {"status": "ok"}
+    return {"status": "ok", "deleted_count": count}
 
 
 @router.post("/broadcast")

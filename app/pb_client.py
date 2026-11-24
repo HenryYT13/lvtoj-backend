@@ -167,6 +167,20 @@ COLLECTION_SCHEMAS = [
             {"name": "created_at", "type": "text"},
         ],
     },
+    {
+        "name": "lvtoj_notifications",
+        "type": "base",
+        "schema": [
+            {"name": "legacy_id", "type": "number", "required": True},
+            {"name": "user_id", "type": "number", "required": True},
+            {"name": "kind", "type": "text"},
+            {"name": "title", "type": "text", "required": True},
+            {"name": "message", "type": "text"},
+            {"name": "link", "type": "text"},
+            {"name": "is_read", "type": "bool"},
+            {"name": "created_at", "type": "text"},
+        ],
+    },
 ]
 
 

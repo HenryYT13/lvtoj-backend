@@ -12,6 +12,7 @@ from .models import (
     ContestProblem,
     Exam,
     ExamProblem,
+    Notification,
     Problem,
     Submission,
     TestCase,
@@ -32,6 +33,7 @@ MODEL_TO_COLLECTION = {
     ContestParticipant: "lvtoj_contest_participants",
     Submission: "lvtoj_submissions",
     Comment: "lvtoj_comments",
+    Notification: "lvtoj_notifications",
 }
 
 
@@ -167,6 +169,16 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "is_approved": bool(getattr(obj, "is_approved", True)),
             "created_at": _dt_str(obj.created_at),
         }
+    if isinstance(obj, Notification):
+        return {
+            "user_id": int(obj.user_id),
+            "kind": getattr(obj, "kind", "info") or "info",
+            "title": obj.title or "",
+            "message": obj.message or "",
+            "link": obj.link or "",
+            "is_read": bool(obj.is_read),
+            "created_at": _dt_str(obj.created_at),
+        }
     return {}
 
 
@@ -183,7 +195,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
         with SessionLocal() as db:
             # Hydrate local SQLite from PocketBase (PocketBase is source of truth)
             db.execute(text("PRAGMA foreign_keys=OFF"))
-            for model_cls in (Comment, Submission, ContestParticipant, ContestProblem, ExamProblem, TestCase, Contest, Exam, Problem, User):
+            for model_cls in (Notification, Comment, Submission, ContestParticipant, ContestProblem, ExamProblem, TestCase, Contest, Exam, Problem, User):
                 db.query(model_cls).delete()
 
             for r in pb_users:
@@ -313,6 +325,17 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     user_id=int(r["user_id"]),
                     content=r.get("content") or "",
                     is_approved=bool(r.get("is_approved", True)),
+                    created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
+                ))
+            for r in pb.list_all("lvtoj_notifications"):
+                db.add(Notification(
+                    id=int(r["legacy_id"]),
+                    user_id=int(r["user_id"]),
+                    kind=r.get("kind") or "info",
+                    title=r.get("title") or "",
+                    message=r.get("message") or "",
+                    link=r.get("link") or None,
+                    is_read=bool(r.get("is_read", False)),
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
                 ))
             db.flush()
