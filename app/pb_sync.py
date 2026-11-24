@@ -87,6 +87,7 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "io_filename": obj.io_filename or "",
             "sample_input": obj.sample_input or "",
             "sample_output": obj.sample_output or "",
+            "subtask_config": getattr(obj, "subtask_config", None) or "",
             "created_at": _dt_str(obj.created_at),
         }
     if isinstance(obj, TestCase):
@@ -96,6 +97,7 @@ def serialize_model(obj: Any) -> Dict[str, Any]:
             "expected_output": obj.expected_output or "",
             "is_sample": bool(obj.is_sample),
             "order_index": int(obj.order_index or 0),
+            "subtask": int(obj.subtask) if getattr(obj, "subtask", None) is not None else None,
         }
     if isinstance(obj, Exam):
         return {
@@ -224,6 +226,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     io_filename=r.get("io_filename") or None,
                     sample_input=r.get("sample_input") or "",
                     sample_output=r.get("sample_output") or "",
+                    subtask_config=r.get("subtask_config") or None,
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
                 ))
             for r in pb.list_all("lvtoj_test_cases"):
@@ -234,6 +237,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     expected_output=r.get("expected_output") or "",
                     is_sample=bool(r.get("is_sample", False)),
                     order_index=int(r.get("order_index") or 0),
+                    subtask=int(r["subtask"]) if r.get("subtask") is not None else None,
                 ))
             for r in pb.list_all("lvtoj_exams"):
                 db.add(Exam(
@@ -311,6 +315,33 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     is_approved=bool(r.get("is_approved", True)),
                     created_at=_parse_dt(r.get("created_at")) or datetime.utcnow(),
                 ))
+            db.flush()
+
+            # Ensure all problems have subtasks parsed and tests assigned
+            try:
+                from .subtask_service import compute_subtask_assignments, parse_subtasks_from_statement
+                import json
+                for p in db.query(Problem).all():
+                    subs = None
+                    if p.subtask_config:
+                        try:
+                            subs = json.loads(p.subtask_config)
+                        except Exception:
+                            pass
+                    if not subs and p.statement_md:
+                        subs = parse_subtasks_from_statement(p.statement_md)
+                        if subs:
+                            p.subtask_config = json.dumps(subs, ensure_ascii=False)
+                    if subs:
+                        tcs = db.query(TestCase).filter(TestCase.problem_id == p.id).order_by(TestCase.order_index.asc(), TestCase.id.asc()).all()
+                        if tcs and any(tc.subtask is None for tc in tcs):
+                            assigns = compute_subtask_assignments(len(tcs), subs)
+                            for idx, tc in enumerate(tcs):
+                                if tc.subtask is None:
+                                    tc.subtask = assigns[idx] if idx < len(assigns) else int(subs[-1].get("id", len(subs)))
+            except Exception as e_sub:
+                print(f"[PocketBase sync subtasks note] {e_sub}")
+
             db.commit()
             db.execute(text("PRAGMA foreign_keys=ON"))
             print(f"[PocketBase] Synced {len(pb_users)} users from {pb.base_url}")

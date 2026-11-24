@@ -13,9 +13,14 @@ def parse_subtasks_from_statement(statement_md: str) -> List[Dict[str, Any]]:
     raw_items: List[Dict[str, Any]] = []
     lines = statement_md.splitlines()
 
-    # Pattern A: "Subtask 1 (30%): ..." or "Subtask 1 (30 điểm): ..." or "Subtask 1: ... (30%)"
-    pat_subtask = re.compile(
-        r"(?:Subtask|SUBTASK)\s*(\d+)\s*(?:\(\s*(\d+(?:[.,]\d+)?)\s*(%|điểm|đ|pts|points)?\s*\))?\s*[:\-–]?\s*(.*)",
+    # Pattern A1: "Subtask 1: có 70% test..." or "Ràng buộc 1: 30% số test ứng với 30% số điểm..."
+    pat_named = re.compile(
+        r"(?:Subtask|SUBTASK|Ràng\s*buộc|RÀNG\s*BUỘC)\s*(\d+)[\s:]*.*?(?:có\s*)?(\d+(?:[.,]\d+)?)\s*%(?:.*?số\s*điểm)?",
+        re.IGNORECASE,
+    )
+    # Pattern A2: "Subtask 1 (30%): ..." or "Subtask 1 (30 điểm): ..."
+    pat_sub_basic = re.compile(
+        r"(?:Subtask|SUBTASK|Ràng\s*buộc|RÀNG\s*BUỘC)\s*(\d+)\s*(?:\(\s*(\d+(?:[.,]\d+)?)\s*(%|điểm|đ|pts|points)?\s*\))?\s*[:\-–]?\s*(.*)",
         re.IGNORECASE,
     )
     # Pattern B: "30% số điểm: ..." or "30% số test: ..." or "30% điểm: ..."
@@ -27,34 +32,46 @@ def parse_subtasks_from_statement(statement_md: str) -> List[Dict[str, Any]]:
     pat_trailing_pct = re.compile(r"\(\s*(\d+(?:[.,]\d+)?)\s*(%|điểm|đ|pts|points)?\s*\)", re.IGNORECASE)
 
     for raw_line in lines:
-        line = re.sub(r"\*\*", "", raw_line).strip()
-        if not line:
+        cleaned = re.sub(r"[*$`]", "", raw_line).strip()
+        if not cleaned:
             continue
 
-        m_sub = pat_subtask.search(line)
+        # Check pat_named first (e.g. Ràng buộc 1: 30% số test...)
+        m_named = pat_named.search(cleaned)
+        if m_named:
+            idx = int(m_named.group(1))
+            val = float(m_named.group(2).replace(",", "."))
+            raw_items.append({
+                "id": idx,
+                "name": f"Subtask {idx}",
+                "raw_value": val,
+                "is_percent": True,
+                "description": cleaned[:200],
+            })
+            continue
+
+        m_sub = pat_sub_basic.search(cleaned)
         if m_sub:
             idx = int(m_sub.group(1))
             val_str = m_sub.group(2)
-            unit = (m_sub.group(3) or "").lower()
             desc = (m_sub.group(4) or "").strip()
             if not val_str:
                 m_trail = pat_trailing_pct.search(desc)
                 if m_trail:
                     val_str = m_trail.group(1)
-                    unit = (m_trail.group(2) or "").lower()
             if val_str:
                 val = float(val_str.replace(",", "."))
                 raw_items.append({
                     "id": idx,
                     "name": f"Subtask {idx}",
                     "raw_value": val,
-                    "is_percent": unit == "%" or unit == "",
+                    "is_percent": True,
                     "description": desc[:200],
                 })
             continue
 
-        m_pct = pat_percent_lead.match(line)
-        if m_pct and ("điểm" in line.lower() or "test" in line.lower() or "%" in line):
+        m_pct = pat_percent_lead.match(cleaned)
+        if m_pct and ("điểm" in cleaned.lower() or "test" in cleaned.lower() or "%" in cleaned):
             val = float(m_pct.group(1).replace(",", "."))
             if 0 < val <= 100:
                 idx = len(raw_items) + 1

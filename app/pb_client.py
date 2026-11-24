@@ -42,6 +42,7 @@ COLLECTION_SCHEMAS = [
             {"name": "title_en", "type": "text"},
             {"name": "statement_md", "type": "text"},
             {"name": "statement_md_en", "type": "text"},
+            {"name": "subtask_config", "type": "text"},
             {"name": "difficulty", "type": "text"},
             {"name": "tags", "type": "text"},
             {"name": "category", "type": "text"},
@@ -67,6 +68,7 @@ COLLECTION_SCHEMAS = [
             {"name": "expected_output", "type": "text"},
             {"name": "is_sample", "type": "bool"},
             {"name": "order_index", "type": "number"},
+            {"name": "subtask", "type": "number"},
         ],
     },
     {
@@ -215,10 +217,20 @@ class PocketBaseClient:
 
     def ensure_collections(self):
         existing = self._request("GET", "/api/collections?perPage=200")
-        names = {c["name"] for c in existing.get("items", [])}
+        by_name = {c["name"]: c for c in existing.get("items", [])}
         for spec in COLLECTION_SCHEMAS:
-            if spec["name"] not in names:
+            c = by_name.get(spec["name"])
+            if not c:
                 self._request("POST", "/api/collections", body=spec)
+            else:
+                existing_fnames = {f.get("name") for f in c.get("schema", [])}
+                missing_fields = [f for f in spec.get("schema", []) if f.get("name") not in existing_fnames]
+                if missing_fields:
+                    new_schema = list(c.get("schema", [])) + missing_fields
+                    try:
+                        self._request("PATCH", f"/api/collections/{c['id']}", body={"schema": new_schema})
+                    except Exception:
+                        pass
 
     def list_all(self, collection: str) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []

@@ -454,6 +454,42 @@ def rejudge_problem(pid: str, db: Session = Depends(get_db), _: User = Depends(r
     return {"status": "started", "total": len(sub_ids)}
 
 
+@router.post("/{pid}/ai-partition-subtasks")
+def ai_partition_subtasks(
+    pid: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Re-read statement, extract subtasks, and partition test cases proportionally."""
+    p = _get(db, pid)
+    statement = p.statement_md or ""
+    subtasks = parse_subtasks_from_statement(statement)
+    if not subtasks:
+        raise HTTPException(
+            400,
+            "Không tìm thấy cấu trúc Subtask/Ràng buộc nào trong đề bài (ví dụ: 'Subtask 1: 50% số điểm' hoặc 'Ràng buộc 1: ...').",
+        )
+
+    p.subtask_config = json.dumps(subtasks, ensure_ascii=False)
+    tcs = db.query(TestCase).filter(TestCase.problem_id == p.id).order_by(TestCase.order_index.asc(), TestCase.id.asc()).all()
+    assigned_count = 0
+    if tcs:
+        assigns = compute_subtask_assignments(len(tcs), subtasks)
+        for idx, tc in enumerate(tcs):
+            tc.subtask = assigns[idx] if idx < len(assigns) else int(subtasks[-1].get("id", len(subtasks)))
+            assigned_count += 1
+
+    db.commit()
+    db.refresh(p)
+    return {
+        "ok": True,
+        "problem_id": p.id,
+        "subtasks": subtasks,
+        "assigned_tests": assigned_count,
+        "tests": [{"id": tc.id, "order_index": tc.order_index, "subtask": tc.subtask} for tc in tcs],
+    }
+
+
 @router.get("/{pid}/tests", response_model=List[TestCaseOut])
 def list_tests(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     return _get(db, pid).test_cases
@@ -600,6 +636,52 @@ async def extract_pdf_markdown(
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+@router.post("/ai-partition-all-subtasks")
+def ai_partition_all_subtasks(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Batch re-read all problem statements, extract subtasks, and partition tests across all problems."""
+    problems = db.query(Problem).all()
+    updated_count = 0
+    skipped_count = 0
+    total_assigned_tests = 0
+    results = []
+
+    for p in problems:
+        statement = p.statement_md or ""
+        subtasks = parse_subtasks_from_statement(statement)
+        if not subtasks:
+            skipped_count += 1
+            continue
+
+        p.subtask_config = json.dumps(subtasks, ensure_ascii=False)
+        tcs = db.query(TestCase).filter(TestCase.problem_id == p.id).order_by(TestCase.order_index.asc(), TestCase.id.asc()).all()
+        if tcs:
+            assigns = compute_subtask_assignments(len(tcs), subtasks)
+            for idx, tc in enumerate(tcs):
+                tc.subtask = assigns[idx] if idx < len(assigns) else int(subtasks[-1].get("id", len(subtasks)))
+                total_assigned_tests += 1
+
+        updated_count += 1
+        results.append({
+            "id": p.id,
+            "code": p.code,
+            "subtasks_count": len(subtasks),
+            "test_count": len(tcs),
+        })
+
+    db.commit()
+    return {
+        "ok": True,
+        "total_problems": len(problems),
+        "updated_problems": updated_count,
+        "skipped_problems": skipped_count,
+        "total_assigned_tests": total_assigned_tests,
+        "details": results,
+    }
 
 
 @router.post("/generate-tests", response_model=GenerateTestsResponse)
