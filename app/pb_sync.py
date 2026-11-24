@@ -214,7 +214,7 @@ def sync_from_pocketbase(SessionLocal) -> None:
                     title_en=r.get("title_en") or None,
                     statement_md=r.get("statement_md") or "",
                     statement_md_en=r.get("statement_md_en") or None,
-                    difficulty=r.get("difficulty") or "easy",
+                    difficulty="hard" if (r.get("difficulty") or "").lower() == "hard" else "easy",
                     tags=r.get("tags") or "",
                     category=r.get("category") or "HSG THPT",
                     year=int(r["year"]) if r.get("year") else 2026,

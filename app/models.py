@@ -41,7 +41,7 @@ class Problem(Base):
     title_en: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, default=None)
     statement_md: Mapped[str] = mapped_column(Text, default="")
     statement_md_en: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
-    difficulty: Mapped[str] = mapped_column(String(16), default="easy")  # easy | medium | hard
+    difficulty: Mapped[str] = mapped_column(String(16), default="easy")  # easy | hard
     tags: Mapped[str] = mapped_column(String(300), default="")  # comma separated
     category: Mapped[str] = mapped_column(String(64), default="HSG THPT")  # Đợt thi (HSG THPT, TS10, etc.)
     year: Mapped[Optional[int]] = mapped_column(Integer, default=2026, nullable=True, index=True)  # Năm thi
@@ -359,7 +359,7 @@ class ProblemDifficultyVote(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    difficulty: Mapped[str] = mapped_column(String(16))  # easy | medium | hard
+    difficulty: Mapped[str] = mapped_column(String(16))  # easy | hard
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (UniqueConstraint("problem_id", "user_id", name="uq_prob_diff_vote"),)

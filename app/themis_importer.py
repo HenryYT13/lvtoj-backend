@@ -12,7 +12,7 @@ from .models import Problem, TestCase
 BAC_NINH_STATEMENTS = {
     "TONGUOC": {
         "title": "Tổng ước | HSG Bắc Ninh 2025 - 2026",
-        "difficulty": "medium",
+        "difficulty": "easy",
         "category": "Đề thi HSG Bắc Ninh 2025 - 2026",
         "points": 60.0,
         "time_limit_ms": 1000,
@@ -41,7 +41,7 @@ Ghi ra tệp văn bản `TONGUOC.OUT` một số duy nhất là kết quả tìm
     },
     "NGUYENTO": {
         "title": "Nguyên tố | HSG Bắc Ninh 2025 - 2026",
-        "difficulty": "medium",
+        "difficulty": "easy",
         "category": "Đề thi HSG Bắc Ninh 2025 - 2026",
         "points": 60.0,
         "time_limit_ms": 1500,
@@ -80,7 +80,7 @@ Ghi ra tệp văn bản `NGUYENTO.OUT` gồm $Q$ dòng, mỗi dòng ghi kết qu
     },
     "DOIXUNG": {
         "title": "Đối xứng | HSG Bắc Ninh 2025 - 2026",
-        "difficulty": "medium",
+        "difficulty": "hard",
         "category": "Đề thi HSG Bắc Ninh 2025 - 2026",
         "points": 40.0,
         "time_limit_ms": 1000,
@@ -307,7 +307,7 @@ def import_themis_contest_db(
     directory_path: str,
     category: str = "Chưa phân loại",
     is_public: bool = True,
-    default_difficulty: str = "medium",
+    default_difficulty: str = "easy",
     default_points: float = 100.0,
 ) -> List[Dict]:
     """Scan and import all problems and tests found in directory_path using the provided DB session."""
