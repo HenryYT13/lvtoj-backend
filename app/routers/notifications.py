@@ -79,6 +79,55 @@ def delete_notification(
     return {"status": "ok"}
 
 
+@router.get("/admin/broadcasts")
+def admin_list_broadcasts(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    from sqlalchemy import desc
+    notifs = db.scalars(
+        select(Notification)
+        .order_by(desc(Notification.id))
+        .limit(200)
+    ).all()
+    groups = {}
+    for n in notifs:
+        key = (n.title, n.message or "", n.link or "", str(n.created_at)[:16])
+        if key not in groups:
+            groups[key] = {
+                "sample_id": n.id,
+                "title": n.title,
+                "message": n.message or "",
+                "link": n.link or "",
+                "kind": n.kind,
+                "created_at": n.created_at.isoformat() if n.created_at else "",
+                "recipient_count": 0,
+            }
+        groups[key]["recipient_count"] += 1
+    return {"items": list(groups.values())}
+
+
+@router.delete("/admin/broadcast/{sample_id}")
+def admin_delete_broadcast(
+    sample_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    target = db.get(Notification, sample_id)
+    if not target:
+        raise HTTPException(404, "Không tìm thấy thông báo")
+    stmt = select(Notification).where(
+        Notification.title == target.title,
+        Notification.message == target.message,
+    )
+    matches = db.scalars(stmt).all()
+    count = len(matches)
+    for n in matches:
+        db.delete(n)
+    db.commit()
+    return {"status": "ok", "deleted_count": count}
+
+
 @router.delete("/admin/clear-all")
 def admin_clear_all_notifications(
     db: Session = Depends(get_db),
