@@ -654,8 +654,8 @@ def split_problems_heuristic(full_text: str) -> List[Dict]:
         io_name = normalize_io_slug(info.get("io_filename"), code)
         formatted = format_sample_table(formatted, io_name)
 
-        # Determine heuristic difficulty & category (binary: easy / hard)
-        diff = "easy" if i < 2 else "hard"
+        # Determine heuristic difficulty & category
+        diff = "easy" if i == 0 else ("medium" if i < 3 else "hard")
         cat = "Chưa phân loại"
         lower_text = cleaned.lower()
         if any(k in lower_text for k in ["đồ thị", "cây", "đỉnh", "cạnh", "dijkstra", "bfs", "dfs"]):
@@ -1100,7 +1100,8 @@ def _parse_pdf2md_json_response(text_response: str, full_text: str) -> Optional[
         clean_title = re.sub(r"^((?:Bài|Câu|BÀI|CÂU|Problem|Task)\s*\d+)\s+([A-Za-zÀ-ỹ0-9])", r"\1: \2", clean_title).strip()
 
         diff = str(p.get("difficulty", "easy")).lower().strip()
-        diff = "hard" if diff == "hard" else "easy"
+        if diff not in ["easy", "medium", "hard"]:
+            diff = "easy"
         cat = str(p.get("category", "")).strip()
         if not cat or cat in ["Chưa phân loại", "Toán học", "Mảng & Chuỗi", "Quy hoạch động"]:
             cat = exam_info["category"]
@@ -1235,7 +1236,7 @@ QUY TẮC 4 - TỰ ĐỘNG PHÂN TÍCH THÔNG TIN KỲ THI (ĐỢT THI & NĂM TH
    - "io_filename": Tên file không có đuôi .INP/.OUT, BẮT BUỘC VIẾT HOA TOÀN BỘ (ví dụ: "CAPSO", "TRANH", "THUONG").
    - "category": Đợt thi của bài (chính là đợt thi ở trên: ví dụ "Tuyển sinh 10 Chuyên" hoặc "HSG THPT").
    - "year": Năm thi của đề (ví dụ: 2025).
-   - "difficulty": "easy" (Dễ) hoặc "hard" (Khó).
+   - "difficulty": "easy" (Dễ), "medium" (Trung bình), hoặc "hard" (Khó).
    - "tags": Gợi ý tag gồm năm, tỉnh, đợt thi (ví dụ: "2025, Bắc Ninh, HSG").
 
 QUY TẮC 5 - SCHEMA JSON TRẢ VỀ:

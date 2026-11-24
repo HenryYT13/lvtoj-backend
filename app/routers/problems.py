@@ -990,15 +990,13 @@ def get_difficulty_votes(
         .filter(ProblemDifficultyVote.problem_id == problem_id)
         .all()
     )
-    counts = {"easy": 0, "hard": 0}
+    counts = {"easy": 0, "medium": 0, "hard": 0}
     my_vote = None
     for r in rows:
         if r.vote in counts:
             counts[r.vote] += 1
-        elif r.vote == "medium":
-            counts["easy"] += 1
         if current_user and r.user_id == current_user.id:
-            my_vote = "easy" if r.vote == "medium" else r.vote
+            my_vote = r.vote
     total = sum(counts.values())
     return {"counts": counts, "total": total, "my_vote": my_vote}
 
@@ -1013,8 +1011,8 @@ def vote_difficulty(
     from ..models import ProblemDifficultyVote, Submission
 
     vote = (payload or {}).get("vote")
-    if vote not in ("easy", "hard"):
-        raise HTTPException(400, "Mức độ không hợp lệ (easy, hard)")
+    if vote not in ("easy", "medium", "hard"):
+        raise HTTPException(400, "Mức độ không hợp lệ (easy, medium, hard)")
 
     problem = db.query(Problem).filter(Problem.id == problem_id).first()
     if not problem:

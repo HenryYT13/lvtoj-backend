@@ -184,7 +184,7 @@ class ProblemBase(BaseModel):
     title_en: Optional[str] = Field(default=None, max_length=200)
     statement_md: str = ""
     statement_md_en: Optional[str] = None
-    difficulty: Literal["easy", "hard"] = "easy"
+    difficulty: Literal["easy", "medium", "hard"] = "easy"
     tags: str = ""
     category: str = "HSG THPT"
     year: Optional[int] = Field(default=2026, ge=1990, le=2100)
@@ -204,9 +204,10 @@ class ProblemBase(BaseModel):
     @field_validator("difficulty", mode="before")
     @classmethod
     def clean_difficulty(cls, v):
-        if not v or v == "medium":
+        if not v:
             return "easy"
-        return "hard" if str(v).lower() == "hard" else "easy"
+        s = str(v).lower().strip()
+        return s if s in ("easy", "medium", "hard") else "easy"
 
     @field_validator("io_filename", mode="before")
     @classmethod
@@ -242,7 +243,7 @@ class ProblemUpdate(BaseModel):
     title_en: Optional[str] = None
     statement_md: Optional[str] = None
     statement_md_en: Optional[str] = None
-    difficulty: Optional[Literal["easy", "hard"]] = None
+    difficulty: Optional[Literal["easy", "medium", "hard"]] = None
     tags: Optional[str] = None
     category: Optional[str] = None
     year: Optional[int] = Field(default=None, ge=1990, le=2100)
@@ -263,9 +264,10 @@ class ProblemUpdate(BaseModel):
     @field_validator("difficulty", mode="before")
     @classmethod
     def clean_difficulty(cls, v):
-        if not v or v == "medium":
+        if not v:
             return "easy"
-        return "hard" if str(v).lower() == "hard" else "easy"
+        s = str(v).lower().strip()
+        return s if s in ("easy", "medium", "hard") else "easy"
 
     @field_validator("io_filename", mode="before")
     @classmethod

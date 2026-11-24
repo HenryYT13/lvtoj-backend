@@ -116,11 +116,12 @@ def get_user_profile(
 
     diff_stats = {
         "easy": {"solved": 0, "total": 0},
+        "medium": {"solved": 0, "total": 0},
         "hard": {"solved": 0, "total": 0},
     }
     tag_map = {}
     for p in all_probs:
-        d_key = "hard" if p.difficulty == "hard" else "easy"
+        d_key = p.difficulty if p.difficulty in diff_stats else "easy"
         diff_stats[d_key]["total"] += 1
         is_solved = p.id in solved_set
         if is_solved:

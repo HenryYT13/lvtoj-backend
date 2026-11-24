@@ -541,7 +541,7 @@ def convert_exam_to_contest(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from ..auth import hash_password
     from ..models import Contest, ContestProblem
 
@@ -552,13 +552,26 @@ def convert_exam_to_contest(
     payload = body or {}
     duration_min = int(payload.get("duration_minutes") or 180)
     pwd = str(payload.get("password") or "").strip()
-    now = datetime.utcnow()
+    
+    start_time_raw = payload.get("start_time")
+    if start_time_raw:
+        try:
+            st = datetime.fromisoformat(str(start_time_raw).replace("Z", "+00:00"))
+            if st.tzinfo is not None:
+                start_time = st.astimezone(timezone.utc).replace(tzinfo=None)
+            else:
+                start_time = st
+        except Exception:
+            start_time = datetime.utcnow()
+    else:
+        start_time = datetime.utcnow()
+
     contest = Contest(
         code=f"{exam.code}-C"[:32],
         title=str(payload.get("title") or f"Kỳ thi: {exam.title}")[:200],
         description=exam.description or f"Chuyển từ đề thi {exam.title}",
-        start_time=now,
-        end_time=now + timedelta(minutes=max(10, duration_min)),
+        start_time=start_time,
+        end_time=start_time + timedelta(minutes=max(10, duration_min)),
         password_hash=hash_password(pwd) if pwd else None,
         is_public=bool(payload.get("is_public", exam.is_public)),
         allowed_role=exam.allowed_role,
