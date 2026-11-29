@@ -177,3 +177,40 @@ def test_totp_and_zalo_2fa_lifecycle(client_and_db):
     assert login_res.status_code == 200
     assert "access_token" in login_res.json()
     assert login_res.json().get("two_factor_required", False) is False
+
+
+def test_google_login_bypasses_2fa(client_and_db):
+    from unittest.mock import patch
+    client, db, _ = client_and_db
+    
+    existing = db.query(User).filter(User.username == "google_user_2fa").first()
+    if existing:
+        db.delete(existing)
+        db.commit()
+
+    user = User(
+        username="google_user_2fa",
+        password_hash=hash_password("pw123"),
+        role="user",
+        is_approved=True,
+        two_factor_enabled=True,
+        totp_enabled=True,
+        google_sub="mock_google_sub_123",
+        google_email="test@gmail.com",
+    )
+    db.add(user)
+    db.commit()
+
+    try:
+        with patch("app.routers.auth._verify_google_id_token", return_value={"sub": "mock_google_sub_123", "email": "test@gmail.com"}):
+            res = client.post("/api/auth/google/login", json={"credential": "mock_token"})
+            assert res.status_code == 200
+            data = res.json()
+            assert "access_token" in data
+            assert data.get("two_factor_required", False) is False
+            assert data["user"]["username"] == "google_user_2fa"
+    finally:
+        db.delete(user)
+        db.commit()
+
+

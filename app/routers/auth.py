@@ -259,30 +259,7 @@ async def google_login(request: Request, body: GoogleCredentialRequest, db: Sess
     if not getattr(user, "is_approved", True):
         raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
 
-    # Kiểm tra xác thực 2 bước (2FA)
-    if getattr(user, "two_factor_enabled", False):
-        temp_token = create_temp_2fa_token(user.id)
-        methods = []
-        if getattr(user, "totp_enabled", False):
-            methods.append("totp")
-        if getattr(user, "zalo_2fa_enabled", False):
-            methods.append("zalo")
-            if user.zalo_chat_id:
-                otp = generate_and_save_otp(user.id, db, channel="zalo")
-                asyncio.create_task(
-                    send_zalo_message(
-                        user.zalo_chat_id,
-                        f"🔐 [LVTOJ] Mã OTP đăng nhập Google của bạn là: {otp}\n"
-                        f"Mã có hiệu lực trong 5 phút. Vui lòng không cung cấp mã này cho người khác.",
-                    )
-                )
-        return Token(
-            two_factor_required=True,
-            temp_token=temp_token,
-            methods=methods,
-            zalo_chat_id_masked=user.zalo_chat_id_masked,
-        )
-
+    # Khi đăng nhập bằng Google, danh tính và 2FA đã được Google bảo vệ nên không bắt buộc xác thực lại 2FA
     jti = secrets.token_hex(16)
     user.active_session_token = jti
     _record_login_session(db, user, jti, request)
