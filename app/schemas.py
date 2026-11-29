@@ -36,6 +36,10 @@ class UserOut(ORM):
     pending_avatar_url: Optional[str] = None
     must_change_password: bool = False
     google_email: Optional[str] = None
+    two_factor_enabled: bool = False
+    totp_enabled: bool = False
+    zalo_2fa_enabled: bool = False
+    zalo_chat_id_masked: Optional[str] = None
     created_at: datetime
 
 
@@ -131,9 +135,13 @@ class UserPublicListItem(BaseModel):
 
 
 class Token(BaseModel):
-    access_token: str
+    access_token: Optional[str] = None
     token_type: str = "bearer"
-    user: UserOut
+    user: Optional[UserOut] = None
+    two_factor_required: bool = False
+    temp_token: Optional[str] = None
+    methods: Optional[List[str]] = None
+    zalo_chat_id_masked: Optional[str] = None
 
 
 class RegisterResponse(BaseModel):
@@ -654,5 +662,48 @@ class NotificationBroadcastRequest(BaseModel):
 class PushSubscriptionIn(BaseModel):
     endpoint: str = Field(min_length=10, max_length=2000)
     keys: dict
+
+
+class TotpSetupResponse(BaseModel):
+    secret: str
+    otpauth_url: str
+    qr_code_svg: str
+
+
+class VerifyCodeRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=32)
+
+
+class Disable2FARequest(BaseModel):
+    password: Optional[str] = Field(default=None, max_length=128)
+    code: Optional[str] = Field(default=None, max_length=32)
+
+
+class ZaloSetupResponse(BaseModel):
+    link_code: str
+    bot_name: str
+    bot_available: bool
+    webhook_url: str
+
+
+class ZaloDirectLinkRequest(BaseModel):
+    chat_id: str = Field(min_length=3, max_length=64)
+
+
+class VerifyLogin2FARequest(BaseModel):
+    temp_token: str = Field(min_length=10)
+    code: str = Field(min_length=6, max_length=32)
+
+
+class ResendZaloOTPRequest(BaseModel):
+    temp_token: str = Field(min_length=10)
+
+
+class Login2FARequiredResponse(BaseModel):
+    two_factor_required: bool = True
+    temp_token: str
+    methods: List[str]
+    zalo_chat_id_masked: Optional[str] = None
+
 
 

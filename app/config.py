@@ -46,4 +46,7 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://oj.api.thetechdude.io.vn
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
 VAPID_CLAIM_EMAIL = os.getenv("VAPID_CLAIM_EMAIL", "mailto:admin@thetechdude.io.vn").strip()
+ZALO_BOT_TOKEN = os.getenv("ZALO_BOT_TOKEN", "").strip()
+ZALO_BOT_NAME = os.getenv("ZALO_BOT_NAME", "LVTOJ Bot").strip()
+
 

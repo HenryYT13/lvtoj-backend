@@ -32,6 +32,25 @@ def create_access_token(user: User, jti: Optional[str] = None) -> str:
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def create_temp_2fa_token(user_id: int) -> str:
+    """Create a short-lived token valid for 5 minutes solely for 2FA verification."""
+    exp = datetime.utcnow() + timedelta(minutes=5)
+    payload = {"sub": str(user_id), "scope": "2fa_pending", "exp": exp}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def verify_temp_2fa_token(token: str) -> int:
+    """Verify short-lived 2FA token and return user_id."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("scope") != "2fa_pending":
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Phiên xác thực 2FA không hợp lệ")
+        return int(payload.get("sub"))
+    except (JWTError, TypeError, ValueError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Phiên xác thực 2FA đã hết hạn hoặc không hợp lệ. Vui lòng đăng nhập lại.")
+
+
+
 def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
     if not token:
         return None

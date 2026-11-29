@@ -30,6 +30,34 @@ class User(Base):
     active_session_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     custom_templates: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     comment_muted_until: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    two_factor_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    totp_secret: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    pending_totp_secret: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    zalo_2fa_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    zalo_chat_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    zalo_link_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None)
+    two_factor_backup_codes: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    @property
+    def zalo_chat_id_masked(self) -> Optional[str]:
+        if not self.zalo_chat_id:
+            return None
+        s = str(self.zalo_chat_id)
+        if len(s) <= 4:
+            return "****"
+        return s[:2] + "****" + s[-2:]
+
+
+
+class TwoFactorCode(Base):
+    __tablename__ = "two_factor_codes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(128))
+    channel: Mapped[str] = mapped_column(String(16), default="zalo")  # 'zalo' | 'login'
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

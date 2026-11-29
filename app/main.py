@@ -117,6 +117,22 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN custom_templates TEXT"))
         if "comment_muted_until" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN comment_muted_until DATETIME"))
+        if "two_factor_enabled" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN two_factor_enabled BOOLEAN DEFAULT 0"))
+        if "totp_enabled" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN totp_enabled BOOLEAN DEFAULT 0"))
+        if "totp_secret" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN totp_secret VARCHAR(64)"))
+        if "pending_totp_secret" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN pending_totp_secret VARCHAR(64)"))
+        if "zalo_2fa_enabled" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN zalo_2fa_enabled BOOLEAN DEFAULT 0"))
+        if "zalo_chat_id" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN zalo_chat_id VARCHAR(64)"))
+        if "zalo_link_code" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN zalo_link_code VARCHAR(32)"))
+        if "two_factor_backup_codes" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN two_factor_backup_codes TEXT"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")
