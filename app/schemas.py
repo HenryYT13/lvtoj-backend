@@ -5,8 +5,9 @@ from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
-Language = Literal["cpp14", "cpp17", "cpp20", "cpp26", "python3"]
+Language = Literal["cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"]
 TeamRole = Literal["H/S đội tuyển LVT", "Khác"]
+AgeBand = Literal["under_16", "16_17", "18_plus", "unknown"]
 
 
 class ORM(BaseModel):
@@ -18,6 +19,11 @@ class UserCreate(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
     password: str = Field(min_length=6, max_length=128)
     accepted_privacy: bool = False
+    accepted_terms: Optional[bool] = None
+    age_band: AgeBand = "unknown"
+    guardian_acknowledged: bool = False
+    privacy_version: str = Field(default="2026-12-06", max_length=32)
+    terms_version: str = Field(default="2026-12-06", max_length=32)
 
 
 class UserOut(ORM):
@@ -40,6 +46,12 @@ class UserOut(ORM):
     totp_enabled: bool = False
     zalo_2fa_enabled: bool = False
     zalo_chat_id_masked: Optional[str] = None
+    age_band: str = "unknown"
+    public_profile: bool = True
+    privacy_policy_version: Optional[str] = None
+    terms_version: Optional[str] = None
+    guardian_acknowledged: bool = False
+    processing_restricted: bool = False
     created_at: datetime
 
 
@@ -82,6 +94,61 @@ class GoogleRegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_.-]+$")
     password: str = Field(min_length=6, max_length=128)
     accepted_privacy: bool = False
+    accepted_terms: Optional[bool] = None
+    age_band: AgeBand = "unknown"
+    guardian_acknowledged: bool = False
+    privacy_version: str = Field(default="2026-12-06", max_length=32)
+    terms_version: str = Field(default="2026-12-06", max_length=32)
+
+
+class UserPrivacyUpdate(BaseModel):
+    age_band: Optional[AgeBand] = None
+    public_profile: Optional[bool] = None
+    public_favourites: Optional[bool] = None
+    guardian_acknowledged: Optional[bool] = None
+    processing_restricted: Optional[bool] = None
+
+
+class ConsentRecordOut(ORM):
+    id: int
+    purpose: str
+    policy_version: str
+    granted: bool
+    method: str
+    age_band_at_time: str
+    created_at: datetime
+
+
+class PrivacyRequestCreate(BaseModel):
+    request_type: Literal["export", "withdraw_consent", "stop_processing", "delete_account", "guardian_inquiry"]
+    requester_role: Literal["user", "guardian"] = "user"
+    guardian_contact: Optional[str] = Field(default=None, max_length=255)
+    details: str = Field(default="", max_length=2000)
+
+
+class PrivacyRequestOut(ORM):
+    id: int
+    user_id: Optional[int] = None
+    username_snapshot: str
+    request_type: str
+    requester_role: str
+    guardian_contact: Optional[str] = None
+    details: str
+    status: str
+    admin_note: Optional[str] = None
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+class PrivacyRequestAdminUpdate(BaseModel):
+    status: Literal["pending", "in_progress", "completed", "rejected"]
+    admin_note: Optional[str] = Field(default=None, max_length=2000)
+
+
+class DeleteAccountRequest(BaseModel):
+    password: Optional[str] = Field(default=None, max_length=128)
+    confirm_username: str = Field(min_length=1, max_length=64)
+    reason: Optional[str] = Field(default="", max_length=500)
 
 
 class UserTempLockRequest(BaseModel):

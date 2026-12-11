@@ -38,6 +38,12 @@ class User(Base):
     zalo_chat_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     zalo_link_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None)
     two_factor_backup_codes: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    age_band: Mapped[str] = mapped_column(String(16), default="unknown")  # 'under_16' | '16_17' | '18_plus' | 'unknown'
+    public_profile: Mapped[bool] = mapped_column(Boolean, default=True)
+    privacy_policy_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None)
+    terms_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default=None)
+    guardian_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
+    processing_restricted: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     @property
@@ -163,7 +169,7 @@ class Submission(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
     contest_id: Mapped[Optional[int]] = mapped_column(ForeignKey("contests.id", ondelete="SET NULL"), nullable=True, index=True)
-    language: Mapped[str] = mapped_column(String(16))  # 'cpp14' | 'cpp17' | 'cpp20' | 'cpp26' | 'python3'
+    language: Mapped[str] = mapped_column(String(16))  # 'cpp14' | 'cpp17' | 'cpp20' | 'cpp26' | 'cpp26_themis' | 'python3'
     source_code: Mapped[str] = mapped_column(Text)
     verdict: Mapped[str] = mapped_column(String(8))  # AC WA TLE RTE CE
     verdict_source: Mapped[str] = mapped_column(String(16), default="client")
@@ -392,5 +398,38 @@ class ProblemDifficultyVote(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (UniqueConstraint("problem_id", "user_id", name="uq_prob_diff_vote"),)
+
+
+class ConsentRecord(Base):
+    __tablename__ = "consent_records"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    purpose: Mapped[str] = mapped_column(String(64), index=True)  # 'privacy_policy' | 'terms_of_service' | 'guardian_acknowledgment' | 'public_profile' | 'public_favourites'
+    policy_version: Mapped[str] = mapped_column(String(32), default="2026-12-06")
+    granted: Mapped[bool] = mapped_column(Boolean, default=True)
+    method: Mapped[str] = mapped_column(String(32), default="register_form")  # 'register_form' | 'google_register' | 'settings_toggle' | 'guardian_request'
+    age_band_at_time: Mapped[str] = mapped_column(String(16), default="unknown")
+    ip_address: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    user: Mapped[User] = relationship()
+
+
+class PrivacyRequest(Base):
+    __tablename__ = "privacy_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    username_snapshot: Mapped[str] = mapped_column(String(64), default="")
+    request_type: Mapped[str] = mapped_column(String(32), index=True)  # 'export' | 'withdraw_consent' | 'stop_processing' | 'delete_account' | 'guardian_inquiry'
+    requester_role: Mapped[str] = mapped_column(String(16), default="user")  # 'user' | 'guardian'
+    guardian_contact: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
+    details: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # 'pending' | 'in_progress' | 'completed' | 'rejected'
+    admin_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+
+    user: Mapped[Optional[User]] = relationship()
+
 
 

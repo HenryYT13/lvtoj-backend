@@ -325,9 +325,10 @@ def list_submissions(
         .order_by(Submission.id.desc())
     )
 
+    is_own_filter = mine or (current is not None and user_id is not None and user_id == current.id)
     if dt_lvt:
         stmt = stmt.where(Submission.problem_id.in_(locked_pids))
-    elif locked_pids and not (include_all and current and current.role == "admin"):
+    elif locked_pids and not is_own_filter and not (include_all and current and current.role == "admin"):
         stmt = stmt.where(Submission.problem_id.notin_(locked_pids))
 
     if mine:
@@ -374,12 +375,22 @@ def submission_verdict_stats(
     return {"total": total, "verdicts": counts}
 
 
+def _can_view_submission_code(db: Session, s: Submission, current: Optional[User]) -> bool:
+    if current is not None and (current.role == "admin" or current.id == s.user_id):
+        return True
+    if s.contest_id:
+        c = db.get(Contest, s.contest_id)
+        if c and c.start_time <= datetime.utcnow() <= c.end_time:
+            return False
+    return bool(getattr(s, "is_shared", False))
+
+
 @router.get("/compare")
 def compare_submissions(
     a: int = Query(...),
     b: int = Query(...),
     db: Session = Depends(get_db),
-    current: Optional[User] = Depends(get_optional_user),
+    current: User = Depends(get_current_user),
 ):
     """Compare two submissions side-by-side with line diff."""
     import difflib
@@ -392,8 +403,10 @@ def compare_submissions(
     locked_pids = get_dt_lvt_locked_problem_ids(db)
     for s in (sa, sb):
         if s.problem_id in locked_pids:
-            if not current or (current.role != "admin" and current.id != s.user_id):
+            if current.role != "admin" and current.id != s.user_id:
                 raise HTTPException(403, "Chỉ Admin và tác giả mới có thể xem mã nguồn bài nộp ĐT LVT.")
+        elif not _can_view_submission_code(db, s, current):
+            raise HTTPException(403, "Mã nguồn bài nộp này ở chế độ riêng tư.")
 
     lines_a = (sa.source_code or "").splitlines()
     lines_b = (sb.source_code or "").splitlines()
@@ -426,7 +439,15 @@ def get_submission(
     if s.problem_id in locked_pids:
         if not current or (current.role != "admin" and current.id != s.user_id):
             raise HTTPException(403, "Chỉ Admin và người nộp bài mới có thể xem mã nguồn bài nộp ĐT LVT.")
-    return _out(s, detail=True)
+    if s.contest_id:
+        c = db.get(Contest, s.contest_id)
+        if c and c.start_time <= datetime.utcnow() <= c.end_time:
+            if not current or (current.role != "admin" and current.id != s.user_id):
+                raise HTTPException(403, "Không thể xem chi tiết bài nộp của người khác khi kỳ thi đang diễn ra.")
+    out = _out(s, detail=True)
+    if not _can_view_submission_code(db, s, current):
+        out.source_code = "// Mã nguồn được giữ riêng tư bởi tác giả."
+    return out
 
 
 @router.delete("", status_code=204)

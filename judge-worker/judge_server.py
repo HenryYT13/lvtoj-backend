@@ -23,6 +23,10 @@ CPP_STANDARDS = {
     "cpp17": "-std=c++17",
     "cpp20": "-std=c++20",
     "cpp26": "-std=c++26",
+    "cpp26_themis": "-std=c++26",
+}
+CPP_EXTRA_FLAGS = {
+    "cpp26_themis": ["-s", "-static", "-lm"],
 }
 SUPPORTED_LANGUAGES = set(CPP_STANDARDS.keys()) | {"python3"}
 
@@ -76,6 +80,7 @@ def _get_compiler_versions() -> Dict[str, str]:
         "cpp17": f"{gxx_ver} (-std=c++17)",
         "cpp20": f"{gxx_ver} (-std=c++20)",
         "cpp26": f"{gxx_ver} (-std=c++26)",
+        "cpp26_themis": f"{gxx_ver} (-std=c++26 -O2 -s -static -lm)",
         "python3": py_ver,
     }
     return _COMPILER_VERSIONS
@@ -136,7 +141,7 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(body.source_code)
             comp = subprocess.run(
-                ["g++", "-O2", CPP_STANDARDS[body.language], "-pipe", src_path, "-o", bin_path],
+                ["g++", "-O2", CPP_STANDARDS[body.language], *CPP_EXTRA_FLAGS.get(body.language, []), "-pipe", src_path, "-o", bin_path],
                 cwd=workdir,
                 capture_output=True,
                 text=True,
@@ -282,7 +287,7 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(body.source_code)
             comp = subprocess.run(
-                ["g++", "-O2", CPP_STANDARDS[body.language], "-pipe", src_path, "-o", bin_path],
+                ["g++", "-O2", CPP_STANDARDS[body.language], *CPP_EXTRA_FLAGS.get(body.language, []), "-pipe", src_path, "-o", bin_path],
                 cwd=workdir,
                 capture_output=True,
                 text=True,

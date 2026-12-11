@@ -21,7 +21,7 @@ from ..auth import (
 )
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..models import User, UserSession
+from ..models import ConsentRecord, User, UserSession
 from ..moderation_service import moderate_content
 from ..schemas import (
     ChangePasswordRequest,
@@ -53,13 +53,86 @@ from ..zalo_service import handle_zalo_webhook_payload, send_zalo_message
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-@router.post("/register", response_model=RegisterResponse, status_code=201)
-def register(body: UserCreate, db: Session = Depends(get_db)):
+def _extract_client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    fwd = request.headers.get("x-forwarded-for", "")
+    return (fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else ""))[:64]
+
+
+def _validate_and_prepare_registration_consents(body) -> tuple[str, bool, str, str]:
     if not body.accepted_privacy:
         raise HTTPException(
             400,
-            "Bạn phải chấp nhận điều khoản riêng tư và xác nhận đã được phụ huynh / người giám hộ cho phép.",
+            "Bạn phải chấp nhận Chính sách Quyền riêng tư trước khi đăng ký.",
         )
+    if getattr(body, "accepted_terms", None) is False:
+        raise HTTPException(
+            400,
+            "Bạn phải đồng ý với Điều khoản dịch vụ (Terms of Service) trước khi đăng ký.",
+        )
+    age_band = getattr(body, "age_band", "unknown") or "unknown"
+    guardian_ack = bool(getattr(body, "guardian_acknowledged", False))
+    if age_band == "under_16" and not guardian_ack:
+        raise HTTPException(
+            400,
+            "Người dùng dưới 16 tuổi cần xác nhận có sự đồng ý của cha mẹ hoặc người giám hộ hợp pháp.",
+        )
+    p_ver = (getattr(body, "privacy_version", None) or "2026-12-06")[:32]
+    t_ver = (getattr(body, "terms_version", None) or "2026-12-06")[:32]
+    return age_band, guardian_ack, p_ver, t_ver
+
+
+def _save_registration_consents(
+    db: Session,
+    user: User,
+    age_band: str,
+    guardian_ack: bool,
+    p_ver: str,
+    t_ver: str,
+    method: str,
+    request: Optional[Request],
+) -> None:
+    ip = _extract_client_ip(request)
+    db.add(
+        ConsentRecord(
+            user_id=user.id,
+            purpose="privacy_policy",
+            policy_version=p_ver,
+            granted=True,
+            method=method,
+            age_band_at_time=age_band,
+            ip_address=ip,
+        )
+    )
+    db.add(
+        ConsentRecord(
+            user_id=user.id,
+            purpose="terms_of_service",
+            policy_version=t_ver,
+            granted=True,
+            method=method,
+            age_band_at_time=age_band,
+            ip_address=ip,
+        )
+    )
+    if guardian_ack:
+        db.add(
+            ConsentRecord(
+                user_id=user.id,
+                purpose="guardian_acknowledgment",
+                policy_version=p_ver,
+                granted=True,
+                method=method,
+                age_band_at_time=age_band,
+                ip_address=ip,
+            )
+        )
+
+
+@router.post("/register", response_model=RegisterResponse, status_code=201)
+def register(body: UserCreate, request: Request, db: Session = Depends(get_db)):
+    age_band, guardian_ack, p_ver, t_ver = _validate_and_prepare_registration_consents(body)
     if db.scalar(select(User).where(User.username == body.username)):
         raise HTTPException(400, "Tên đăng nhập đã được sử dụng")
 
@@ -71,8 +144,15 @@ def register(body: UserCreate, db: Session = Depends(get_db)):
         team_role="Khác",
         is_approved=False,
         is_banned=False,
+        age_band=age_band,
+        public_profile=(age_band != "under_16"),
+        privacy_policy_version=p_ver,
+        terms_version=t_ver,
+        guardian_acknowledged=guardian_ack,
     )
     db.add(user)
+    db.flush()
+    _save_registration_consents(db, user, age_band, guardian_ack, p_ver, t_ver, "register_form", request)
     db.commit()
     db.refresh(user)
     notify_discord(
@@ -279,12 +359,8 @@ def google_verify(body: GoogleCredentialRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/google/register", response_model=RegisterResponse, status_code=201)
-def google_register(body: GoogleRegisterRequest, db: Session = Depends(get_db)):
-    if not body.accepted_privacy:
-        raise HTTPException(
-            400,
-            "Bạn phải chấp nhận điều khoản riêng tư và xác nhận đã được phụ huynh / người giám hộ cho phép.",
-        )
+def google_register(body: GoogleRegisterRequest, request: Request, db: Session = Depends(get_db)):
+    age_band, guardian_ack, p_ver, t_ver = _validate_and_prepare_registration_consents(body)
     info = _verify_google_id_token(body.credential)
     sub = info["sub"]
     email = info["email"]
@@ -303,8 +379,15 @@ def google_register(body: GoogleRegisterRequest, db: Session = Depends(get_db)):
         is_banned=False,
         google_sub=sub,
         google_email=email,
+        age_band=age_band,
+        public_profile=(age_band != "under_16"),
+        privacy_policy_version=p_ver,
+        terms_version=t_ver,
+        guardian_acknowledged=guardian_ack,
     )
     db.add(user)
+    db.flush()
+    _save_registration_consents(db, user, age_band, guardian_ack, p_ver, t_ver, "google_register", request)
     db.commit()
     db.refresh(user)
     notify_discord(

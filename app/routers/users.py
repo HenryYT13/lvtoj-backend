@@ -5,8 +5,8 @@ import json
 import secrets
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..auth import (
@@ -16,16 +16,35 @@ from ..auth import (
     has_role_access,
     hash_password,
     require_admin,
+    verify_password,
 )
 from ..notify_service import push_notification
 from ..badge_service import award_badge, evaluate_and_award_badges
 from ..database import get_db
-from ..models import Problem, ProblemBookmark, Submission, User, UserBadge
+from ..models import (
+    Comment,
+    ConsentRecord,
+    PrivacyRequest,
+    Problem,
+    ProblemBookmark,
+    ProblemNote,
+    PushSubscription,
+    Submission,
+    User,
+    UserBadge,
+    UserSession,
+)
 from ..moderation_service import moderate_content
 from ..schemas import (
+    ConsentRecordOut,
+    DeleteAccountRequest,
+    PrivacyRequestAdminUpdate,
+    PrivacyRequestCreate,
+    PrivacyRequestOut,
     UserAboutUpdate,
     UserAvatarUpdate,
     UserOut,
+    UserPrivacyUpdate,
     UserProfileOut,
     UserProfileUpdate,
     UserPublicListItem,
@@ -39,10 +58,16 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 
 @router.get("/directory", response_model=List[UserPublicListItem])
 def list_public_users(db: Session = Depends(get_db)):
-    """Public directory of active, approved members (no sensitive PII)."""
+    """Public directory of active, approved members (no sensitive PII, respects public_profile)."""
     users = db.scalars(
         select(User)
-        .where(User.is_approved == True, User.is_banned == False, User.role != "banned")
+        .where(
+            User.is_approved == True,
+            User.is_banned == False,
+            User.role != "banned",
+            User.public_profile == True,
+            User.processing_restricted == False,
+        )
         .order_by(User.id.asc())
     ).all()
 
@@ -86,6 +111,9 @@ def get_user_profile(
     u = db.scalar(select(User).where(User.username == username))
     if not u:
         raise HTTPException(404, "Không tìm thấy người dùng")
+    is_owner_or_admin = viewer is not None and (viewer.id == u.id or viewer.role == "admin")
+    if (not getattr(u, "public_profile", True) or getattr(u, "processing_restricted", False)) and not is_owner_or_admin:
+        raise HTTPException(403, "Hồ sơ này đang ở chế độ riêng tư để bảo vệ quyền riêng tư người dùng.")
 
     locked_pids = get_dt_lvt_locked_problem_ids(db)
     can_view_locked = has_role_access(viewer, "H/S đội tuyển LVT")
@@ -642,6 +670,285 @@ def scan_users_violations(db: Session = Depends(get_db), admin: User = Depends(r
         "flagged_count": sum(1 for r in results if r["flagged"]),
         "results": results,
     }
+
+
+# =========================================================================
+# Data Subject Rights, Privacy Controls, Guardian Requests & Account Deletion
+# =========================================================================
+
+
+@router.get("/me/consents", response_model=List[ConsentRecordOut])
+def get_my_consents(db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+    return db.scalars(
+        select(ConsentRecord).where(ConsentRecord.user_id == current.id).order_by(ConsentRecord.created_at.desc())
+    ).all()
+
+
+@router.patch("/me/privacy", response_model=UserOut)
+def update_my_privacy(
+    body: UserPrivacyUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    ip = (request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else ""))[:64]
+    if body.age_band is not None:
+        current.age_band = body.age_band
+        if body.age_band == "under_16" and body.public_profile is None:
+            current.public_profile = False
+    if body.guardian_acknowledged is not None:
+        current.guardian_acknowledged = bool(body.guardian_acknowledged)
+        db.add(
+            ConsentRecord(
+                user_id=current.id,
+                purpose="guardian_acknowledgment",
+                policy_version=current.privacy_policy_version or "2026-12-06",
+                granted=bool(body.guardian_acknowledged),
+                method="settings_toggle",
+                age_band_at_time=current.age_band or "unknown",
+                ip_address=ip,
+            )
+        )
+    if body.public_profile is not None:
+        current.public_profile = bool(body.public_profile)
+        db.add(
+            ConsentRecord(
+                user_id=current.id,
+                purpose="public_profile",
+                policy_version=current.privacy_policy_version or "2026-12-06",
+                granted=bool(body.public_profile),
+                method="settings_toggle",
+                age_band_at_time=current.age_band or "unknown",
+                ip_address=ip,
+            )
+        )
+    if body.public_favourites is not None:
+        current.public_favourites = bool(body.public_favourites)
+        db.add(
+            ConsentRecord(
+                user_id=current.id,
+                purpose="public_favourites",
+                policy_version=current.privacy_policy_version or "2026-12-06",
+                granted=bool(body.public_favourites),
+                method="settings_toggle",
+                age_band_at_time=current.age_band or "unknown",
+                ip_address=ip,
+            )
+        )
+    if body.processing_restricted is not None:
+        current.processing_restricted = bool(body.processing_restricted)
+        if current.processing_restricted:
+            current.public_profile = False
+    db.commit()
+    db.refresh(current)
+    return current
+
+
+@router.get("/me/data-export")
+def export_my_data(db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+    """Export personal and educational data belonging to the authenticated user (Law 91/2025/QH15)."""
+    subs = db.scalars(select(Submission).where(Submission.user_id == current.id).order_by(Submission.id.desc())).all()
+    notes = db.scalars(select(ProblemNote).where(ProblemNote.user_id == current.id)).all()
+    bookmarks = db.scalars(select(ProblemBookmark).where(ProblemBookmark.user_id == current.id)).all()
+    comments = db.scalars(select(Comment).where(Comment.user_id == current.id)).all()
+    consents = db.scalars(select(ConsentRecord).where(ConsentRecord.user_id == current.id)).all()
+    reqs = db.scalars(select(PrivacyRequest).where(PrivacyRequest.user_id == current.id)).all()
+    badges = db.scalars(select(UserBadge).where(UserBadge.user_id == current.id)).all()
+
+    payload = {
+        "exported_at": datetime.utcnow().isoformat() + "Z",
+        "account": {
+            "id": current.id,
+            "username": current.username,
+            "display_name": current.display_name,
+            "role": current.role,
+            "team_role": current.team_role,
+            "age_band": getattr(current, "age_band", "unknown"),
+            "public_profile": bool(getattr(current, "public_profile", True)),
+            "guardian_acknowledged": bool(getattr(current, "guardian_acknowledged", False)),
+            "processing_restricted": bool(getattr(current, "processing_restricted", False)),
+            "privacy_policy_version": getattr(current, "privacy_policy_version", None),
+            "terms_version": getattr(current, "terms_version", None),
+            "google_email": current.google_email,
+            "zalo_chat_id_masked": current.zalo_chat_id_masked,
+            "two_factor_enabled": bool(current.two_factor_enabled),
+            "about_me": current.about_me,
+            "created_at": current.created_at.isoformat() if current.created_at else None,
+        },
+        "consent_records": [
+            {
+                "purpose": c.purpose,
+                "policy_version": c.policy_version,
+                "granted": c.granted,
+                "method": c.method,
+                "age_band_at_time": c.age_band_at_time,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+            }
+            for c in consents
+        ],
+        "privacy_requests": [
+            {
+                "id": r.id,
+                "request_type": r.request_type,
+                "requester_role": r.requester_role,
+                "status": r.status,
+                "details": r.details,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+            }
+            for r in reqs
+        ],
+        "submissions": [
+            {
+                "id": s.id,
+                "problem_id": s.problem_id,
+                "contest_id": s.contest_id,
+                "language": s.language,
+                "verdict": s.verdict,
+                "verdict_source": s.verdict_source,
+                "score": s.score,
+                "execution_time_ms": s.execution_time_ms,
+                "is_shared": bool(s.is_shared),
+                "source_code": s.source_code,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
+            }
+            for s in subs
+        ],
+        "notes": [{"problem_id": n.problem_id, "content": n.content} for n in notes],
+        "bookmarks": [{"problem_id": b.problem_id, "is_public": bool(b.is_public)} for b in bookmarks],
+        "comments": [{"id": cm.id, "problem_id": cm.problem_id, "content": cm.content, "created_at": cm.created_at.isoformat() if cm.created_at else None} for cm in comments],
+        "badges": [{"key": bg.badge_key, "title": bg.title, "awarded_at": bg.awarded_at.isoformat() if bg.awarded_at else None} for bg in badges],
+    }
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="lvtoj-data-export-{current.username}.json"'},
+    )
+
+
+@router.get("/me/privacy-requests", response_model=List[PrivacyRequestOut])
+def list_my_privacy_requests(db: Session = Depends(get_db), current: User = Depends(get_current_user)):
+    return db.scalars(
+        select(PrivacyRequest).where(PrivacyRequest.user_id == current.id).order_by(PrivacyRequest.created_at.desc())
+    ).all()
+
+
+@router.post("/me/privacy-requests", response_model=PrivacyRequestOut, status_code=201)
+def create_my_privacy_request(
+    body: PrivacyRequestCreate,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    existing_open = db.scalar(
+        select(PrivacyRequest).where(
+            PrivacyRequest.user_id == current.id,
+            PrivacyRequest.request_type == body.request_type,
+            PrivacyRequest.status.in_(["pending", "in_progress"]),
+        )
+    )
+    if existing_open:
+        raise HTTPException(409, "Bạn đã có một yêu cầu cùng loại đang chờ xử lý.")
+
+    req = PrivacyRequest(
+        user_id=current.id,
+        username_snapshot=current.username,
+        request_type=body.request_type,
+        requester_role=body.requester_role,
+        guardian_contact=(body.guardian_contact or "").strip() or None,
+        details=(body.details or "").strip(),
+        status="pending",
+    )
+    if body.request_type in ("stop_processing", "withdraw_consent"):
+        current.processing_restricted = True
+        current.public_profile = False
+        db.add(
+            ConsentRecord(
+                user_id=current.id,
+                purpose="privacy_policy",
+                policy_version=current.privacy_policy_version or "2026-12-06",
+                granted=False,
+                method="guardian_request" if body.requester_role == "guardian" else "settings_toggle",
+                age_band_at_time=current.age_band or "unknown",
+                ip_address="",
+            )
+        )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+    return req
+
+
+@router.post("/me/delete-account")
+def delete_my_account(
+    body: DeleteAccountRequest,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    """Authenticated self-service account deletion with re-authentication and safe cascade."""
+    if current.role == "admin":
+        raise HTTPException(400, "Tài khoản Admin không thể tự xóa trực tiếp qua API này để tránh mất quyền quản trị hệ thống.")
+    if body.confirm_username.strip() != current.username:
+        raise HTTPException(400, "Tên đăng nhập xác nhận không khớp.")
+    if body.password:
+        if not verify_password(body.password, current.password_hash):
+            raise HTTPException(401, "Mật khẩu xác nhận không chính xác.")
+    elif not current.google_sub:
+        raise HTTPException(400, "Vui lòng nhập mật khẩu hiện tại để xác nhận xóa tài khoản.")
+
+    # Revoke active sessions and unlink external identifiers before deletion
+    current.active_session_token = None
+    current.google_sub = None
+    current.google_email = None
+    current.totp_secret = None
+    current.pending_totp_secret = None
+    current.zalo_chat_id = None
+    current.zalo_link_code = None
+    current.two_factor_backup_codes = None
+    db.execute(update(UserSession).where(UserSession.user_id == current.id).values(is_active=False))
+    db.query(PushSubscription).filter(PushSubscription.user_id == current.id).delete()
+
+    # Record anonymized compliance audit entry
+    audit_req = PrivacyRequest(
+        user_id=None,
+        username_snapshot="[deleted]",
+        request_type="delete_account",
+        requester_role="user",
+        details=f"Self-service deletion completed. Reason: {(body.reason or '').strip()[:200]}",
+        status="completed",
+        resolved_at=datetime.utcnow(),
+    )
+    db.add(audit_req)
+    db.delete(current)
+    db.commit()
+    return {
+        "status": "deleted",
+        "message": "Tài khoản và dữ liệu cá nhân đã được xóa khỏi hệ thống chính. Bản sao lưu dự phòng định kỳ sẽ tự động hết hạn trong tối đa 30 ngày.",
+    }
+
+
+@router.get("/privacy-requests", response_model=List[PrivacyRequestOut])
+def admin_list_privacy_requests(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    return db.scalars(select(PrivacyRequest).order_by(PrivacyRequest.created_at.desc()).limit(200)).all()
+
+
+@router.patch("/privacy-requests/{req_id}", response_model=PrivacyRequestOut)
+def admin_update_privacy_request(
+    req_id: int,
+    body: PrivacyRequestAdminUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    req = db.get(PrivacyRequest, req_id)
+    if not req:
+        raise HTTPException(404, "Không tìm thấy yêu cầu quyền riêng tư")
+    req.status = body.status
+    if body.admin_note is not None:
+        req.admin_note = body.admin_note
+    if body.status in ("completed", "rejected"):
+        req.resolved_at = datetime.utcnow()
+    db.commit()
+    db.refresh(req)
+    return req
 
 
 @router.delete("/{uid}", status_code=204)

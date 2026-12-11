@@ -133,6 +133,18 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE users ADD COLUMN zalo_link_code VARCHAR(32)"))
         if "two_factor_backup_codes" not in cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN two_factor_backup_codes TEXT"))
+        if "age_band" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN age_band VARCHAR(16) DEFAULT 'unknown'"))
+        if "public_profile" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN public_profile BOOLEAN DEFAULT 1"))
+        if "privacy_policy_version" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN privacy_policy_version VARCHAR(32)"))
+        if "terms_version" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN terms_version VARCHAR(32)"))
+        if "guardian_acknowledged" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN guardian_acknowledged BOOLEAN DEFAULT 0"))
+        if "processing_restricted" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN processing_restricted BOOLEAN DEFAULT 0"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] users: {e}")

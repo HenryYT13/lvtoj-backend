@@ -18,7 +18,7 @@ _SPEC.loader.exec_module(judge_server)
 
 
 def test_schemas_accept_all_supported_languages():
-    for lang in ("cpp14", "cpp17", "cpp20", "cpp26", "python3"):
+    for lang in ("cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"):
         sc = SubmissionCreate(
             problem_id=1,
             language=lang,
@@ -57,6 +57,10 @@ def test_judge_server_language_flags():
         "cpp17": "-std=c++17",
         "cpp20": "-std=c++20",
         "cpp26": "-std=c++26",
+        "cpp26_themis": "-std=c++26",
     }
-    assert judge_server.SUPPORTED_LANGUAGES == {"cpp14", "cpp17", "cpp20", "cpp26", "python3"}
-    assert set(judge_server.health()["languages"]) == {"cpp14", "cpp17", "cpp20", "cpp26", "python3"}
+    assert judge_server.CPP_EXTRA_FLAGS == {
+        "cpp26_themis": ["-s", "-static", "-lm"],
+    }
+    assert judge_server.SUPPORTED_LANGUAGES == {"cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"}
+    assert set(judge_server.health()["languages"]) == {"cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"}
