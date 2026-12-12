@@ -42,6 +42,7 @@ class TestSelfReportedVerdictAndRanking(unittest.TestCase):
         self.student = self.db.query(User).filter(User.username == "self_report_student").first()
         if not self.student:
             self.student = User(
+                active_session_token="fixture-session",
                 username="self_report_student",
                 password_hash=hash_password("pass123"),
                 role="student",
@@ -58,7 +59,7 @@ class TestSelfReportedVerdictAndRanking(unittest.TestCase):
             self.db.commit()
             self.db.refresh(self.problem)
 
-        self.auth_headers = {"Authorization": f"Bearer {create_access_token(self.student)}"}
+        self.auth_headers = {"Authorization": f"Bearer {create_access_token(self.student, jti=self.student.active_session_token)}"}
 
     def tearDown(self):
         self.db.close()

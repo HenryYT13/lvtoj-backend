@@ -2,8 +2,10 @@ import asyncio
 import json
 import secrets
 from typing import Optional
-import urllib.parse
-import urllib.request
+from google.auth import exceptions as google_errors
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
+from starlette.concurrency import run_in_threadpool
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordRequestForm
@@ -66,7 +68,7 @@ def _validate_and_prepare_registration_consents(body) -> tuple[str, bool, str, s
             400,
             "Bạn phải chấp nhận Chính sách Quyền riêng tư trước khi đăng ký.",
         )
-    if getattr(body, "accepted_terms", None) is False:
+    if getattr(body, "accepted_terms", None) is not True:
         raise HTTPException(
             400,
             "Bạn phải đồng ý với Điều khoản dịch vụ (Terms of Service) trước khi đăng ký.",
@@ -145,7 +147,7 @@ def register(body: UserCreate, request: Request, db: Session = Depends(get_db)):
         is_approved=False,
         is_banned=False,
         age_band=age_band,
-        public_profile=(age_band != "under_16"),
+        public_profile=False,
         privacy_policy_version=p_ver,
         terms_version=t_ver,
         guardian_acknowledged=guardian_ack,
@@ -187,6 +189,10 @@ async def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), d
     user = db.scalar(select(User).where(User.username == form.username))
     if not user or not verify_password(form.password, user.password_hash):
         raise HTTPException(401, "Tên đăng nhập hoặc mật khẩu không chính xác")
+    return await _finish_login(request, user, db)
+
+
+async def _finish_login(request: Request, user: User, db: Session):
     if user.role == "banned" or getattr(user, "is_banned", False):
         raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
     if not getattr(user, "is_approved", True):
@@ -276,16 +282,18 @@ def change_password(
 def _verify_google_id_token(credential: str) -> dict:
     if not config.GOOGLE_CLIENT_ID:
         raise HTTPException(501, "Tính năng liên kết Google chưa được cấu hình GOOGLE_CLIENT_ID trên máy chủ.")
-    url = "https://oauth2.googleapis.com/tokeninfo?" + urllib.parse.urlencode({"id_token": credential})
+    def fetch_keys(*args, **kwargs):
+        kwargs["timeout"] = 5
+        return GoogleRequest()(*args, **kwargs)
+
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            info = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        raise HTTPException(401, "Token Google không hợp lệ hoặc đã hết hạn")
-    if info.get("aud") != config.GOOGLE_CLIENT_ID:
-        raise HTTPException(401, "Google Client ID không khớp")
-    if str(info.get("email_verified")).lower() != "true" or not info.get("sub") or not info.get("email"):
-        raise HTTPException(401, "Tài khoản Google chưa xác minh email")
+        info = id_token.verify_oauth2_token(credential, fetch_keys, config.GOOGLE_CLIENT_ID)
+    except google_errors.TransportError:
+        raise HTTPException(503, "Tạm thời không tải được khóa Google") from None
+    except (ValueError, TypeError, KeyError, google_errors.GoogleAuthError):
+        raise HTTPException(401, "ID token Google không hợp lệ") from None
+    if info.get("email_verified") is not True or not info.get("sub") or not info.get("email"):
+        raise HTTPException(401, "Thiếu thông tin Google đã xác minh")
     return info
 
 
@@ -330,21 +338,11 @@ def unlink_google(
 
 @router.post("/google/login", response_model=Token)
 async def google_login(request: Request, body: GoogleCredentialRequest, db: Session = Depends(get_db)):
-    info = _verify_google_id_token(body.credential)
+    info = await run_in_threadpool(_verify_google_id_token, body.credential)
     user = db.scalar(select(User).where(User.google_sub == info["sub"]))
     if not user:
         raise HTTPException(404, "Tài khoản Google này chưa được liên kết với tài khoản LVTOJ nào. Hãy đăng ký bằng Google hoặc đăng nhập bằng mật khẩu để liên kết.")
-    if user.role == "banned" or getattr(user, "is_banned", False):
-        raise HTTPException(403, "Tài khoản của bạn đã bị khóa (banned) do vi phạm tiêu chuẩn cộng đồng.")
-    if not getattr(user, "is_approved", True):
-        raise HTTPException(403, "Tài khoản của bạn đang chờ Admin duyệt.")
-
-    # Khi đăng nhập bằng Google, danh tính và 2FA đã được Google bảo vệ nên không bắt buộc xác thực lại 2FA
-    jti = secrets.token_hex(16)
-    user.active_session_token = jti
-    _record_login_session(db, user, jti, request)
-    db.commit()
-    return Token(access_token=create_access_token(user, jti=jti), user=UserOut.model_validate(user))
+    return await _finish_login(request, user, db)
 
 
 @router.post("/google/verify")
@@ -380,7 +378,7 @@ def google_register(body: GoogleRegisterRequest, request: Request, db: Session =
         google_sub=sub,
         google_email=email,
         age_band=age_band,
-        public_profile=(age_band != "under_16"),
+        public_profile=False,
         privacy_policy_version=p_ver,
         terms_version=t_ver,
         guardian_acknowledged=guardian_ack,
@@ -578,6 +576,9 @@ def verify_login_2fa(
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(404, "Không tìm thấy người dùng")
+
+    if user.role == "banned" or user.is_banned or not user.is_approved or not user.two_factor_enabled:
+        raise HTTPException(403, "Trạng thái tài khoản đã thay đổi")
 
     clean_code = body.code.strip()
     valid = False

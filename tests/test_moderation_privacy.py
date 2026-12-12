@@ -44,6 +44,7 @@ class TestModerationPrivacy(unittest.TestCase):
         self.student = self.db.query(User).filter(User.username == "student_test").first()
         if not self.student:
             self.student = User(
+                active_session_token="fixture-session",
                 username="student_test",
                 password_hash=hash_password("pass123"),
                 role="student",
@@ -61,7 +62,7 @@ class TestModerationPrivacy(unittest.TestCase):
             )
             self.db.add(self.problem)
         self.db.commit()
-        self.token = create_access_token(self.student)
+        self.token = create_access_token(self.student, jti=self.student.active_session_token)
         self.auth_headers = {"Authorization": f"Bearer {self.token}"}
 
     def tearDown(self):

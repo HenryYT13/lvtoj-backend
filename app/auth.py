@@ -24,11 +24,12 @@ def verify_password(p: str, h: str) -> bool:
     return pwd_context.verify(p, h)
 
 
-def create_access_token(user: User, jti: Optional[str] = None) -> str:
+def create_access_token(user: User, *, jti: str) -> str:
     exp = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload = {"sub": str(user.id), "role": user.role, "exp": exp}
-    if jti:
-        payload["jti"] = jti
+    payload = {"scope": "access", "sub": str(user.id), "role": user.role, "exp": exp}
+    if not jti:
+        raise ValueError("Missing session ID")
+    payload["jti"] = jti
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -64,7 +65,9 @@ def get_optional_user(token: Optional[str] = Depends(oauth2_scheme), db: Session
         return None
     active_tok = getattr(user, "active_session_token", None)
     token_jti = payload.get("jti")
-    if active_tok and token_jti != active_tok:
+    if payload.get("scope") != "access" or not payload.get("exp"):
+        return None
+    if not active_tok or token_jti != active_tok:
         return None
     return user
 

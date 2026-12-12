@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlsplit
 
 _BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _ENV_PATH = os.path.join(_BACKEND_DIR, ".env")
@@ -16,13 +17,32 @@ if os.path.exists(_ENV_PATH):
     except Exception:
         pass
 
-SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if len(SECRET_KEY.encode()) < 32 or SECRET_KEY == "replace-with-output-of-openssl-rand-hex-32":
+    raise RuntimeError("Set a random SECRET_KEY of at least 32 bytes")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "10080"))  # 7 days
 _DEFAULT_DB_PATH = os.path.join(_BACKEND_DIR, "data", "oj.db")
 
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{_DEFAULT_DB_PATH}")
-CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+def _cors_origins(raw: str) -> list[str]:
+    origins = []
+    for value in raw.split(","):
+        origin = value.strip().rstrip("/")
+        if not origin:
+            continue
+        url = urlsplit(origin)
+        local = url.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (not url.hostname or url.username is not None or "*" in origin
+                or origin != f"{url.scheme}://{url.netloc}"
+                or url.scheme not in ({"https", "http"} if local else {"https"})
+                or url.port == 0 or any(ch.isspace() for ch in origin)):
+            raise ValueError("Invalid CORS_ORIGINS entry")
+        origins.append(origin)
+    return origins
+
+
+CORS_ORIGINS = _cors_origins(os.getenv("CORS_ORIGINS", "http://localhost:5173"))
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")

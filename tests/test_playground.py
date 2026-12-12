@@ -19,6 +19,7 @@ def _ensure_student_token() -> str:
         u = db.query(User).filter(User.username == "pg_test_user").first()
         if not u:
             u = User(
+                active_session_token="fixture-session",
                 username="pg_test_user",
                 password_hash=hash_password("secret123"),
                 role="student",
@@ -28,7 +29,7 @@ def _ensure_student_token() -> str:
             db.add(u)
             db.commit()
             db.refresh(u)
-        return create_access_token(u)
+        return create_access_token(u, jti=u.active_session_token)
     finally:
         db.close()
 

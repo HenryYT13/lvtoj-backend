@@ -21,6 +21,7 @@ def client_and_db():
         db.commit()
 
     user = User(
+        active_session_token="fixture-session",
         username="student_2fa",
         password_hash=hash_password("password123"),
         role="student",
@@ -43,7 +44,7 @@ def client_and_db():
 def test_totp_and_zalo_2fa_lifecycle(client_and_db):
     client, db, user = client_and_db
 
-    token = create_access_token(user)
+    token = create_access_token(user, jti=user.active_session_token)
     headers = {"Authorization": f"Bearer {token}"}
 
     # 1. Check 2FA status initially (disabled)
@@ -179,7 +180,7 @@ def test_totp_and_zalo_2fa_lifecycle(client_and_db):
     assert login_res.json().get("two_factor_required", False) is False
 
 
-def test_google_login_bypasses_2fa(client_and_db):
+def test_google_login_requires_2fa(client_and_db):
     from unittest.mock import patch
     client, db, _ = client_and_db
     
@@ -189,12 +190,14 @@ def test_google_login_bypasses_2fa(client_and_db):
         db.commit()
 
     user = User(
+        active_session_token="fixture-session",
         username="google_user_2fa",
         password_hash=hash_password("pw123"),
         role="user",
         is_approved=True,
         two_factor_enabled=True,
         totp_enabled=True,
+        totp_secret=pyotp.random_base32(),
         google_sub="mock_google_sub_123",
         google_email="test@gmail.com",
     )
@@ -206,9 +209,16 @@ def test_google_login_bypasses_2fa(client_and_db):
             res = client.post("/api/auth/google/login", json={"credential": "mock_token"})
             assert res.status_code == 200
             data = res.json()
-            assert "access_token" in data
-            assert data.get("two_factor_required", False) is False
-            assert data["user"]["username"] == "google_user_2fa"
+            assert data["access_token"] is None
+            assert data["two_factor_required"] is True
+            assert "totp" in data["methods"]
+            result = client.post("/api/auth/2fa/verify-login", json={
+                "temp_token": data["temp_token"],
+                "code": pyotp.TOTP(user.totp_secret).now(),
+            })
+            assert result.status_code == 200
+            assert result.json()["access_token"]
+            assert result.json()["user"]["username"] == "google_user_2fa"
     finally:
         db.delete(user)
         db.commit()

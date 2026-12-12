@@ -26,6 +26,7 @@ class TestNewFeatures(unittest.TestCase):
         self.db.commit()
 
         self.admin = User(
+            active_session_token="fixture-session",
             username="nf_admin",
             password_hash=hash_password("adminpass123"),
             role="admin",
@@ -33,6 +34,7 @@ class TestNewFeatures(unittest.TestCase):
             is_approved=True,
         )
         self.other = User(
+            active_session_token="fixture-session",
             username="nf_other",
             password_hash=hash_password("otherpass123"),
             role="student",
@@ -40,6 +42,7 @@ class TestNewFeatures(unittest.TestCase):
             is_approved=True,
         )
         self.team1 = User(
+            active_session_token="fixture-session",
             username="nf_team1",
             password_hash=hash_password("team1pass123"),
             role="student",
@@ -47,6 +50,7 @@ class TestNewFeatures(unittest.TestCase):
             is_approved=True,
         )
         self.team2 = User(
+            active_session_token="fixture-session",
             username="nf_team2",
             password_hash=hash_password("team2pass123"),
             role="student",
@@ -88,10 +92,10 @@ class TestNewFeatures(unittest.TestCase):
         self.db.add(ExamProblem(exam_id=self.locked_exam.id, problem_id=self.locked_prob.id, points=10.0, order_index=0))
         self.db.commit()
 
-        self.admin_hdr = {"Authorization": f"Bearer {create_access_token(self.admin)}"}
-        self.other_hdr = {"Authorization": f"Bearer {create_access_token(self.other)}"}
-        self.team1_hdr = {"Authorization": f"Bearer {create_access_token(self.team1)}"}
-        self.team2_hdr = {"Authorization": f"Bearer {create_access_token(self.team2)}"}
+        self.admin_hdr = {"Authorization": f"Bearer {create_access_token(self.admin, jti=self.admin.active_session_token)}"}
+        self.other_hdr = {"Authorization": f"Bearer {create_access_token(self.other, jti=self.other.active_session_token)}"}
+        self.team1_hdr = {"Authorization": f"Bearer {create_access_token(self.team1, jti=self.team1.active_session_token)}"}
+        self.team2_hdr = {"Authorization": f"Bearer {create_access_token(self.team2, jti=self.team2.active_session_token)}"}
 
     def tearDown(self):
         for uname in ("nf_admin", "nf_pending", "nf_other", "nf_team1", "nf_team2"):
@@ -115,7 +119,7 @@ class TestNewFeatures(unittest.TestCase):
 
         r = self.client.post(
             "/api/auth/register",
-            json={"username": "nf_pending", "password": "password123", "accepted_privacy": True},
+            json={"username": "nf_pending", "password": "password123", "accepted_privacy": True, "accepted_terms": True},
         )
         self.assertEqual(r.status_code, 201)
         data = r.json()
