@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-venv &&
 
 WORKDIR /app
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir fastapi uvicorn pydantic
+    && /opt/venv/bin/pip install --no-cache-dir fastapi "uvicorn[standard]" pydantic websockets
 
 COPY judge_server.py .
 

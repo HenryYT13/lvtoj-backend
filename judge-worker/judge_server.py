@@ -1,4 +1,6 @@
+import asyncio
 import os
+import pty
 import resource
 import shutil
 import signal
@@ -8,7 +10,7 @@ import threading
 import time
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="LVTOJ Docker Judge Worker", version="1.1.0")
@@ -439,3 +441,180 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
         }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+@app.websocket("/ws/run-interactive")
+async def run_interactive_ws(websocket: WebSocket):
+    """Interactive terminal execution over WebSocket using a PTY inside the non-root sandbox."""
+    token = websocket.headers.get("x-judge-token") or websocket.query_params.get("token")
+    if JUDGE_API_TOKEN and token != JUDGE_API_TOKEN:
+        await websocket.close(code=4401)
+        return
+
+    await websocket.accept()
+    workdir = tempfile.mkdtemp(prefix="lvtoj_term_")
+    proc = None
+    master_fd = None
+    try:
+        init = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+        language = str(init.get("language") or "cpp17")
+        source_code = str(init.get("source_code") or "")
+        filename = str(init.get("filename") or "")
+        extra_files = init.get("extra_files") or {}
+        mem_mb = min(512, max(64, int(init.get("memory_limit_mb") or 256)))
+        max_session_sec = min(120, max(5, int(init.get("session_timeout_sec") or 60)))
+
+        if language not in SUPPORTED_LANGUAGES:
+            await websocket.send_json({"type": "error", "message": f"Unsupported language: {language}"})
+            await websocket.close()
+            return
+
+        safe_extra: Dict[str, str] = {}
+        for raw_name, raw_content in extra_files.items():
+            base = os.path.basename(str(raw_name or "").strip())
+            if not base or base in (".", "..") or "/" in base or "\\" in base:
+                continue
+            safe_extra[base] = str(raw_content or "")
+            with open(os.path.join(workdir, base), "w", encoding="utf-8") as ef:
+                ef.write(safe_extra[base])
+
+        raw_fname = os.path.basename(filename.strip())
+        if language in CPP_STANDARDS:
+            src_name = raw_fname if raw_fname.endswith((".cpp", ".cc", ".cxx", ".c")) else "main.cpp"
+            src_path = os.path.join(workdir, src_name)
+            bin_path = os.path.join(workdir, "main")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(source_code)
+            await websocket.send_json({"type": "status", "status": "COMPILING", "message": f"Compiling {src_name}..."})
+            comp = await asyncio.to_thread(
+                subprocess.run,
+                ["g++", "-O2", CPP_STANDARDS[language], *CPP_EXTRA_FLAGS.get(language, []), "-pipe", src_path, "-o", bin_path],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if comp.returncode != 0:
+                await websocket.send_json({
+                    "type": "ce",
+                    "compile_output": (comp.stderr or comp.stdout or "Compilation error")[:MAX_STDERR_BYTES],
+                })
+                await websocket.close()
+                return
+            cmd = [bin_path]
+        else:
+            src_name = raw_fname if raw_fname.endswith(".py") else "main.py"
+            src_path = os.path.join(workdir, src_name)
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(source_code)
+            cmd = ["python3", "-u", src_path]
+
+        run_dir = tempfile.mkdtemp(dir=workdir)
+        for base, content in safe_extra.items():
+            with open(os.path.join(run_dir, base), "w", encoding="utf-8") as ef:
+                ef.write(content)
+
+        master_fd, slave_fd = pty.openpty()
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=run_dir,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            preexec_fn=lambda: _set_limits(mem_mb),
+        )
+        os.close(slave_fd)
+        await websocket.send_json({"type": "status", "status": "RUNNING", "message": f"Running {src_name}..."})
+
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+
+        def _reader():
+            try:
+                while not stop_event.is_set():
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", errors="replace")
+                    asyncio.run_coroutine_threadsafe(
+                        websocket.send_json({"type": "output", "data": text}),
+                        loop,
+                    )
+            finally:
+                loop.call_soon_threadsafe(stop_event.set)
+
+        reader_thread = threading.Thread(target=_reader, daemon=True)
+        reader_thread.start()
+
+        async def _ws_receiver():
+            try:
+                while not stop_event.is_set():
+                    msg = await websocket.receive_json()
+                    mtype = msg.get("type")
+                    if mtype == "input":
+                        data = str(msg.get("data") or "")
+                        if master_fd is not None and data:
+                            os.write(master_fd, data.encode("utf-8"))
+                    elif mtype == "kill":
+                        if proc and proc.poll() is None:
+                            proc.kill()
+                        stop_event.set()
+                        break
+            except WebSocketDisconnect:
+                if proc and proc.poll() is None:
+                    proc.kill()
+                stop_event.set()
+            except Exception:
+                stop_event.set()
+
+        async def _proc_waiter():
+            start = time.monotonic()
+            while proc.poll() is None:
+                if time.monotonic() - start > max_session_sec:
+                    proc.kill()
+                    await websocket.send_json({"type": "output", "data": f"\r\n[Session timed out after {max_session_sec}s]\r\n"})
+                    break
+                if stop_event.is_set():
+                    break
+                await asyncio.sleep(0.05)
+            stop_event.set()
+
+        await asyncio.gather(_ws_receiver(), _proc_waiter())
+        rc = proc.poll()
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        try:
+            await websocket.send_json({
+                "type": "exit",
+                "exit_code": rc if rc is not None else -1,
+                "execution_time_ms": elapsed_ms,
+            })
+        except Exception:
+            pass
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except Exception:
+            pass
+    finally:
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except Exception:
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            await websocket.close()
+        except Exception:
+            pass

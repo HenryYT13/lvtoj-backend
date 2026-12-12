@@ -1,11 +1,14 @@
+import asyncio
 import json
 import urllib.error
 import urllib.request
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy.orm import Session
 
 from .. import config
-from ..auth import get_current_user, require_not_temp_locked
+from ..auth import get_current_user, get_optional_user, is_user_temp_locked, require_not_temp_locked
+from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
 from ..models import User
 from ..schemas import PlaygroundRunOut, PlaygroundRunRequest
@@ -104,3 +107,78 @@ def run_playground_code(
         raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
     except Exception as e:
         raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
+
+
+@router.websocket("/ws/run")
+async def playground_interactive_ws(
+    websocket: WebSocket,
+    token: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    """Relay interactive terminal WebSocket between authenticated user and Docker Judge Worker."""
+    user = get_optional_user(token=token, db=db)
+    if not user or user.role == "banned" or getattr(user, "is_banned", False) or not getattr(user, "is_approved", True):
+        await websocket.close(code=4401)
+        return
+    if is_user_temp_locked(user):
+        await websocket.close(code=4403)
+        return
+
+    await websocket.accept()
+    if not config.JUDGE_SERVER_URL:
+        await websocket.send_json({"type": "error", "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình."})
+        await websocket.close()
+        return
+
+    import websockets
+
+    ws_base = config.JUDGE_SERVER_URL.rstrip("/")
+    if ws_base.startswith("https://"):
+        ws_url = "wss://" + ws_base[len("https://"):] + "/ws/run-interactive"
+    elif ws_base.startswith("http://"):
+        ws_url = "ws://" + ws_base[len("http://"):] + "/ws/run-interactive"
+    else:
+        ws_url = "ws://" + ws_base + "/ws/run-interactive"
+
+    headers = {}
+    if config.JUDGE_API_TOKEN:
+        headers["X-Judge-Token"] = config.JUDGE_API_TOKEN
+
+    try:
+        try:
+            ctx = websockets.connect(ws_url, additional_headers=headers, open_timeout=10)
+        except TypeError:
+            ctx = websockets.connect(ws_url, extra_headers=headers, open_timeout=10)
+
+        async with ctx as judge_ws:
+            async def _client_to_judge():
+                try:
+                    while True:
+                        msg = await websocket.receive_text()
+                        await judge_ws.send(msg)
+                except WebSocketDisconnect:
+                    pass
+
+            async def _judge_to_client():
+                try:
+                    async for msg in judge_ws:
+                        await websocket.send_text(msg)
+                except Exception:
+                    pass
+
+            done, pending = await asyncio.wait(
+                [asyncio.create_task(_client_to_judge()), asyncio.create_task(_judge_to_client())],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+    except Exception as e:
+        try:
+            await websocket.send_json({"type": "error", "message": f"Không kết nối được tới Interactive Terminal trên Judge Server: {e}"})
+        except Exception:
+            pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
