@@ -70,6 +70,8 @@ def run_playground_code(
         "language": body.language,
         "source_code": body.source_code,
         "stdin": body.stdin,
+        "filename": body.filename,
+        "extra_files": body.extra_files or {},
         "time_limit_ms": body.time_limit_ms,
         "memory_limit_mb": body.memory_limit_mb,
     }

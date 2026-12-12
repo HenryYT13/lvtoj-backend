@@ -29,6 +29,10 @@ def _ensure_student_token() -> str:
             db.add(u)
             db.commit()
             db.refresh(u)
+        elif not u.active_session_token:
+            u.active_session_token = "fixture-session"
+            db.commit()
+            db.refresh(u)
         return create_access_token(u, jti=u.active_session_token)
     finally:
         db.close()

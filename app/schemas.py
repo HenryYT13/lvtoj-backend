@@ -684,6 +684,8 @@ class PlaygroundRunRequest(BaseModel):
     language: Language
     source_code: str = Field(min_length=1, max_length=100000)
     stdin: str = Field(default="", max_length=262144)
+    filename: Optional[str] = Field(default=None, max_length=64)
+    extra_files: Optional[Dict[str, str]] = None
     time_limit_ms: int = Field(default=2000, ge=200, le=5000)
     memory_limit_mb: int = Field(default=256, ge=64, le=512)
 

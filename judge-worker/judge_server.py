@@ -50,6 +50,8 @@ class PlaygroundRunRequest(BaseModel):
     language: str
     source_code: str
     stdin: str = ""
+    filename: Optional[str] = None
+    extra_files: Optional[Dict[str, str]] = None
     time_limit_ms: int = Field(default=2000, ge=200, le=5000)
     memory_limit_mb: int = Field(default=256, ge=64, le=512)
 
@@ -280,9 +282,21 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
 
     workdir = tempfile.mkdtemp(prefix="lvtoj_play_")
     try:
+        # Write any companion workspace files (headers / data files) safely inside workdir
+        safe_extra: Dict[str, str] = {}
+        for raw_name, raw_content in (body.extra_files or {}).items():
+            base = os.path.basename(str(raw_name or "").strip())
+            if not base or base in (".", "..") or "/" in base or "\\" in base:
+                continue
+            safe_extra[base] = str(raw_content or "")
+            with open(os.path.join(workdir, base), "w", encoding="utf-8") as ef:
+                ef.write(safe_extra[base])
+
+        raw_fname = os.path.basename(str(body.filename or "").strip())
         compile_output = ""
         if body.language in CPP_STANDARDS:
-            src_path = os.path.join(workdir, "main.cpp")
+            src_name = raw_fname if raw_fname.endswith((".cpp", ".cc", ".cxx", ".c")) else "main.cpp"
+            src_path = os.path.join(workdir, src_name)
             bin_path = os.path.join(workdir, "main")
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(body.source_code)
@@ -310,13 +324,17 @@ def run_playground(body: PlaygroundRunRequest, x_judge_token: Optional[str] = He
             cmd = [bin_path]
             timeout_sec = max(0.2, body.time_limit_ms / 1000.0)
         else:
-            src_path = os.path.join(workdir, "main.py")
+            src_name = raw_fname if raw_fname.endswith(".py") else "main.py"
+            src_path = os.path.join(workdir, src_name)
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(body.source_code)
             cmd = ["python3", src_path]
             timeout_sec = max(0.5, (body.time_limit_ms * 2.0) / 1000.0)
 
         run_dir = tempfile.mkdtemp(dir=workdir)
+        for base, content in safe_extra.items():
+            with open(os.path.join(run_dir, base), "w", encoding="utf-8") as ef:
+                ef.write(content)
         t0 = time.perf_counter()
         timed_out = False
         proc = subprocess.Popen(
