@@ -47,6 +47,7 @@ def test_round_robin_and_failover(monkeypatch):
     monkeypatch.setattr(config, "JUDGE_SERVER_URL", "")
     monkeypatch.setattr(config, "JUDGE_API_TOKEN", "")
     judge_pool._rr_index = 0
+    judge_pool._unhealthy_until.clear()
 
     called = []
 

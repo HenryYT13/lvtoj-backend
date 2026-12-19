@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Dict, List, Optional, Tuple
@@ -12,6 +13,8 @@ from . import config
 
 _rr_lock = threading.Lock()
 _rr_index = 0
+_unhealthy_until: Dict[str, float] = {}
+_UNHEALTHY_COOLDOWN_SEC = 30.0
 
 
 def _parse_nodes_spec(raw: str, default_token: str) -> List[Dict[str, str]]:
@@ -68,16 +71,30 @@ def get_judge_nodes() -> List[Dict[str, str]]:
     return out
 
 
+def _mark_unhealthy(url: str) -> None:
+    with _rr_lock:
+        _unhealthy_until[url] = time.monotonic() + _UNHEALTHY_COOLDOWN_SEC
+
+
+def _mark_healthy(url: str) -> None:
+    with _rr_lock:
+        _unhealthy_until.pop(url, None)
+
+
 def pick_nodes_round_robin() -> List[Dict[str, str]]:
-    """Return configured nodes rotated by round-robin index for load balancing + failover."""
+    """Return configured nodes rotated by round-robin index, prioritizing healthy nodes."""
     global _rr_index
     nodes = get_judge_nodes()
     if len(nodes) <= 1:
         return nodes
+    now = time.monotonic()
     with _rr_lock:
         start = _rr_index % len(nodes)
         _rr_index += 1
-    return nodes[start:] + nodes[:start]
+        rotated = nodes[start:] + nodes[:start]
+        healthy = [n for n in rotated if _unhealthy_until.get(n["url"], 0.0) <= now]
+        unhealthy = [n for n in rotated if _unhealthy_until.get(n["url"], 0.0) > now]
+    return healthy + unhealthy
 
 
 def call_judge_http(
@@ -116,14 +133,17 @@ def call_judge_http(
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                _mark_healthy(node["url"])
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="ignore")
             if e.code in (502, 503, 504):
+                _mark_unhealthy(node["url"])
                 last_err = HTTPException(502, f"Lỗi từ Docker Judge {node['name']} ({e.code}): {detail or e.reason}")
                 continue
             raise HTTPException(502 if e.code >= 500 else e.code, f"Lỗi từ Docker Judge {node['name']} ({e.code}): {detail or e.reason}")
         except Exception as e:
+            _mark_unhealthy(node["url"])
             last_err = HTTPException(502, f"Không kết nối được tới Docker Judge {node['name']} ({node['url']}): {e}")
             continue
 
