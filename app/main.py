@@ -324,24 +324,27 @@ def system_status():
             "detail": str(e)[:120],
         })
 
-    # Docker Judge check
-    t0 = time.perf_counter()
-    judge_url = (settings.JUDGE_SERVER_URL or "http://127.0.0.1:2358")
-    try:
-        r = httpx.get(f"{judge_url.rstrip('/')}/health", timeout=3.0)
-        services.append({
-            "name": "Docker Judge",
-            "status": "ok" if r.status_code < 400 else "degraded",
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "detail": f"HTTP {r.status_code}",
-        })
-    except Exception as e:
-        services.append({
-            "name": "Docker Judge",
-            "status": "down",
-            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "detail": str(e)[:120],
-        })
+    # Docker Judge check (multi-node pool)
+    from .judge_pool import get_judge_nodes
+    judge_nodes = get_judge_nodes() or [{"name": "Docker Judge", "url": "http://127.0.0.1:2358", "token": ""}]
+    for node in judge_nodes:
+        t0 = time.perf_counter()
+        label = f"Docker Judge ({node['name']})" if len(judge_nodes) > 1 else "Docker Judge"
+        try:
+            r = httpx.get(f"{node['url'].rstrip('/')}/health", timeout=3.0)
+            services.append({
+                "name": label,
+                "status": "ok" if r.status_code < 400 else "degraded",
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "detail": f"HTTP {r.status_code} ({node['url']})",
+            })
+        except Exception as e:
+            services.append({
+                "name": label,
+                "status": "down",
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "detail": str(e)[:120],
+            })
 
     # PocketBase check
     t0 = time.perf_counter()

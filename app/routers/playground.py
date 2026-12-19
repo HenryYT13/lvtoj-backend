@@ -10,6 +10,7 @@ from .. import config
 from ..auth import get_current_user, get_optional_user, is_user_temp_locked, require_not_temp_locked
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
+from ..judge_pool import call_judge_http, get_judge_nodes, get_judge_ws_candidates
 from ..models import User
 from ..schemas import PlaygroundRunOut, PlaygroundRunRequest
 
@@ -27,21 +28,28 @@ PLAYGROUND_LANGUAGES = [
 
 @router.get("/languages")
 def get_playground_languages():
-    """Return supported playground languages and live compiler versions from the Docker Judge Server."""
+    """Return supported playground languages and live compiler versions from the Docker Judge Server pool."""
     versions = {}
     judge_available = False
-    if config.JUDGE_SERVER_URL:
+    nodes = get_judge_nodes()
+    healthy_nodes = 0
+    for node in nodes:
         try:
-            req = urllib.request.Request(f"{config.JUDGE_SERVER_URL}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            req = urllib.request.Request(f"{node['url']}/health", method="GET")
+            with urllib.request.urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                versions = data.get("compiler_versions") or {}
-                judge_available = data.get("status") == "ok"
+                if data.get("status") == "ok":
+                    healthy_nodes += 1
+                    judge_available = True
+                    if not versions:
+                        versions = data.get("compiler_versions") or {}
         except Exception:
-            judge_available = False
+            continue
 
     return {
         "judge_available": judge_available,
+        "total_nodes": len(nodes),
+        "healthy_nodes": healthy_nodes,
         "languages": [
             {
                 **lang,
@@ -57,15 +65,15 @@ def run_playground_code(
     body: PlaygroundRunRequest,
     user: User = Depends(get_current_user),
 ):
-    """Execute arbitrary code with custom stdin on the Docker Judge Server without creating any submission."""
+    """Execute arbitrary code with custom stdin on the Docker Judge Server pool without creating any submission."""
     require_not_temp_locked(user)
 
-    if not config.JUDGE_SERVER_URL:
+    if not get_judge_nodes():
         raise HTTPException(
             501,
             detail={
                 "code": "JUDGE_NOT_CONFIGURED",
-                "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.",
+                "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL / JUDGE_NODES) chưa được cấu hình.",
             },
         )
 
@@ -78,35 +86,18 @@ def run_playground_code(
         "time_limit_ms": body.time_limit_ms,
         "memory_limit_mb": body.memory_limit_mb,
     }
-    headers = {"Content-Type": "application/json"}
-    if config.JUDGE_API_TOKEN:
-        headers["X-Judge-Token"] = config.JUDGE_API_TOKEN
-
-    req = urllib.request.Request(
-        f"{config.JUDGE_SERVER_URL}/run",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
+    result = call_judge_http("/run", payload, method="POST", timeout=30)
+    notify_discord(
+        "💻 Chạy Code Playground",
+        color=0x06B6D4,
+        fields=[
+            {"name": "Người dùng", "value": format_user_label(user)},
+            {"name": "Ngôn ngữ", "value": body.language},
+            {"name": "Trạng thái", "value": str(result.get("verdict") or result.get("status") or "OK")},
+            {"name": "Thời gian", "value": f"{int(result.get('execution_time_ms', 0))} ms"},
+        ],
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-        notify_discord(
-            "💻 Chạy Code Playground",
-            color=0x06B6D4,
-            fields=[
-                {"name": "Người dùng", "value": format_user_label(user)},
-                {"name": "Ngôn ngữ", "value": body.language},
-                {"name": "Trạng thái", "value": str(result.get("verdict") or result.get("status") or "OK")},
-                {"name": "Thời gian", "value": f"{int(result.get('execution_time_ms', 0))} ms"},
-            ],
-        )
-        return result
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="ignore")
-        raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
-    except Exception as e:
-        raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
+    return result
 
 
 @router.websocket("/ws/run")
@@ -125,32 +116,41 @@ async def playground_interactive_ws(
         return
 
     await websocket.accept()
-    if not config.JUDGE_SERVER_URL:
-        await websocket.send_json({"type": "error", "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình."})
+    candidates = get_judge_ws_candidates()
+    if not candidates:
+        await websocket.send_json({"type": "error", "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL / JUDGE_NODES) chưa được cấu hình."})
         await websocket.close()
         return
 
     import websockets
 
-    ws_base = config.JUDGE_SERVER_URL.rstrip("/")
-    if ws_base.startswith("https://"):
-        ws_url = "wss://" + ws_base[len("https://"):] + "/ws/run-interactive"
-    elif ws_base.startswith("http://"):
-        ws_url = "ws://" + ws_base[len("http://"):] + "/ws/run-interactive"
-    else:
-        ws_url = "ws://" + ws_base + "/ws/run-interactive"
+    connected_ws = None
+    last_err = None
+    for ws_url, headers, node_name in candidates:
+        try:
+            try:
+                ctx = websockets.connect(ws_url, additional_headers=headers, open_timeout=8)
+            except TypeError:
+                ctx = websockets.connect(ws_url, extra_headers=headers, open_timeout=8)
+            connected_ws = await ctx.__aenter__()
+            break
+        except Exception as e:
+            last_err = f"{node_name}: {e}"
+            continue
 
-    headers = {}
-    if config.JUDGE_API_TOKEN:
-        headers["X-Judge-Token"] = config.JUDGE_API_TOKEN
+    if connected_ws is None:
+        try:
+            await websocket.send_json({"type": "error", "message": f"Không kết nối được tới Interactive Terminal trên các node Judge: {last_err}"})
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+        return
 
     try:
-        try:
-            ctx = websockets.connect(ws_url, additional_headers=headers, open_timeout=10)
-        except TypeError:
-            ctx = websockets.connect(ws_url, extra_headers=headers, open_timeout=10)
-
-        async with ctx as judge_ws:
+        async with connected_ws as judge_ws:
             async def _client_to_judge():
                 try:
                     while True:
@@ -174,7 +174,7 @@ async def playground_interactive_ws(
                 task.cancel()
     except Exception as e:
         try:
-            await websocket.send_json({"type": "error", "message": f"Không kết nối được tới Interactive Terminal trên Judge Server: {e}"})
+            await websocket.send_json({"type": "error", "message": f"Lỗi Interactive Terminal: {e}"})
         except Exception:
             pass
     finally:

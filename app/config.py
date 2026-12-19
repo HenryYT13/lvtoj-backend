@@ -51,7 +51,11 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 RANKING_ENABLED = os.getenv("RANKING_ENABLED", "true").strip().lower() in ("1", "true", "yes")
-JUDGE_SERVER_URL = os.getenv("JUDGE_SERVER_URL", "").strip().rstrip("/")
+JUDGE_NODES = os.getenv("JUDGE_NODES", "").strip()
+_RAW_JUDGE_URL = os.getenv("JUDGE_SERVER_URL", "").strip()
+JUDGE_SERVER_URL = _RAW_JUDGE_URL.split(",")[0].strip().rstrip("/") if _RAW_JUDGE_URL else (
+    JUDGE_NODES.split(",")[0].split("|")[0].strip().rstrip("/") if JUDGE_NODES and not JUDGE_NODES.startswith("[") else ""
+)
 JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "").strip()
 POCKETBASE_URL = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
 POCKETBASE_ADMIN_EMAIL = os.getenv("POCKETBASE_ADMIN_EMAIL", "").strip()

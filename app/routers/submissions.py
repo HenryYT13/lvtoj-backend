@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from .. import config
+from ..judge_pool import call_judge_http, get_judge_nodes
 from ..auth import (
     get_current_user,
     get_dt_lvt_locked_problem_ids,
@@ -67,12 +68,12 @@ def _out(s: Submission, detail: bool = False):
 
 
 def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: Optional[List] = None) -> dict:
-    if not config.JUDGE_SERVER_URL:
+    if not get_judge_nodes():
         raise HTTPException(
             501,
             detail={
                 "code": "JUDGE_NOT_CONFIGURED",
-                "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.",
+                "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL / JUDGE_NODES) chưa được cấu hình.",
             },
         )
     tcs = test_cases if test_cases is not None else (p.test_cases or [])
@@ -91,24 +92,7 @@ def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: 
             for tc in tcs
         ],
     }
-    headers = {"Content-Type": "application/json"}
-    if config.JUDGE_API_TOKEN:
-        headers["X-Judge-Token"] = config.JUDGE_API_TOKEN
-
-    req = urllib.request.Request(
-        f"{config.JUDGE_SERVER_URL}/judge",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="ignore")
-        raise HTTPException(502, f"Lỗi từ Docker Judge Server ({e.code}): {detail or e.reason}")
-    except Exception as e:
-        raise HTTPException(502, f"Không kết nối được tới Docker Judge Server: {e}")
+    return call_judge_http("/judge", payload, method="POST", timeout=60)
 
 
 _VERDICT_COLORS = {
