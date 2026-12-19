@@ -43,7 +43,9 @@ def test_playground_languages_endpoint():
     assert res.status_code == 200
     data = res.json()
     ids = [l["id"] for l in data["languages"]]
-    assert ids == ["cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"]
+    assert ids == [
+        "cpp14", "cpp14_themis", "cpp17", "cpp17_themis", "cpp20", "cpp20_themis", "cpp26", "cpp26_themis", "python3"
+    ]
 
 
 def test_playground_run_requires_auth():

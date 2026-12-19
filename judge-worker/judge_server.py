@@ -22,12 +22,18 @@ MAX_STDERR_BYTES = 16384
 
 CPP_STANDARDS = {
     "cpp14": "-std=c++14",
+    "cpp14_themis": "-std=c++14",
     "cpp17": "-std=c++17",
+    "cpp17_themis": "-std=c++17",
     "cpp20": "-std=c++20",
+    "cpp20_themis": "-std=c++20",
     "cpp26": "-std=c++26",
     "cpp26_themis": "-std=c++26",
 }
 CPP_EXTRA_FLAGS = {
+    "cpp14_themis": ["-s", "-static", "-lm"],
+    "cpp17_themis": ["-s", "-static", "-lm"],
+    "cpp20_themis": ["-s", "-static", "-lm"],
     "cpp26_themis": ["-s", "-static", "-lm"],
 }
 SUPPORTED_LANGUAGES = set(CPP_STANDARDS.keys()) | {"python3"}
@@ -81,8 +87,11 @@ def _get_compiler_versions() -> Dict[str, str]:
         pass
     _COMPILER_VERSIONS = {
         "cpp14": f"{gxx_ver} (-std=c++14)",
+        "cpp14_themis": f"{gxx_ver} (-std=c++14 -O2 -s -static -lm)",
         "cpp17": f"{gxx_ver} (-std=c++17)",
+        "cpp17_themis": f"{gxx_ver} (-std=c++17 -O2 -s -static -lm)",
         "cpp20": f"{gxx_ver} (-std=c++20)",
+        "cpp20_themis": f"{gxx_ver} (-std=c++20 -O2 -s -static -lm)",
         "cpp26": f"{gxx_ver} (-std=c++26)",
         "cpp26_themis": f"{gxx_ver} (-std=c++26 -O2 -s -static -lm)",
         "python3": py_ver,

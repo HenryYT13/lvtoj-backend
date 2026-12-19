@@ -5,7 +5,17 @@ from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Verdict = Literal["AC", "WA", "TLE", "RTE", "CE", "MLE"]
-Language = Literal["cpp14", "cpp17", "cpp20", "cpp26", "cpp26_themis", "python3"]
+Language = Literal[
+    "cpp14",
+    "cpp14_themis",
+    "cpp17",
+    "cpp17_themis",
+    "cpp20",
+    "cpp20_themis",
+    "cpp26",
+    "cpp26_themis",
+    "python3",
+]
 TeamRole = Literal["H/S đội tuyển LVT", "Khác"]
 AgeBand = Literal["under_16", "16_17", "18_plus", "unknown"]
 

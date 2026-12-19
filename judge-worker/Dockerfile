@@ -1,4 +1,4 @@
-FROM gcc:14.2-bookworm
+FROM gcc:16.2-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/*
 

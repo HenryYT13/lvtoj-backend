@@ -18,8 +18,11 @@ router = APIRouter(prefix="/api/playground", tags=["playground"])
 
 PLAYGROUND_LANGUAGES = [
     {"id": "cpp14", "label": "C++14", "flag": "-std=c++14", "filename": "main.cpp", "monaco": "cpp"},
+    {"id": "cpp14_themis", "label": "C++14-Themis", "flag": "-std=c++14 -O2 -s -static -lm", "filename": "main.cpp", "monaco": "cpp"},
     {"id": "cpp17", "label": "C++17", "flag": "-std=c++17", "filename": "main.cpp", "monaco": "cpp"},
+    {"id": "cpp17_themis", "label": "C++17-Themis", "flag": "-std=c++17 -O2 -s -static -lm", "filename": "main.cpp", "monaco": "cpp"},
     {"id": "cpp20", "label": "C++20", "flag": "-std=c++20", "filename": "main.cpp", "monaco": "cpp"},
+    {"id": "cpp20_themis", "label": "C++20-Themis", "flag": "-std=c++20 -O2 -s -static -lm", "filename": "main.cpp", "monaco": "cpp"},
     {"id": "cpp26", "label": "C++26", "flag": "-std=c++26", "filename": "main.cpp", "monaco": "cpp"},
     {"id": "cpp26_themis", "label": "C++26-Themis", "flag": "-std=c++26 -O2 -s -static -lm", "filename": "main.cpp", "monaco": "cpp"},
     {"id": "python3", "label": "Python 3", "flag": "", "filename": "main.py", "monaco": "python"},
