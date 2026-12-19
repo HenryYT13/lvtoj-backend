@@ -190,6 +190,7 @@ class PocketBaseClient:
         self.email = email or config.POCKETBASE_ADMIN_EMAIL
         self.password = password or config.POCKETBASE_ADMIN_PASSWORD
         self._token: str = ""
+        self._is_v23: Optional[bool] = None
         self._lock = threading.Lock()
 
     @property
@@ -218,16 +219,32 @@ class PocketBaseClient:
     def auth_admin(self) -> str:
         with self._lock:
             payload = json.dumps({"identity": self.email, "password": self.password}).encode("utf-8")
-            req = urllib.request.Request(
-                f"{self.base_url}/api/admins/auth-with-password",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-            self._token = res["token"]
-            return self._token
+            endpoints = [
+                ("/api/collections/_superusers/auth-with-password", True),
+                ("/api/admins/auth-with-password", False),
+            ]
+            last_err: Optional[Exception] = None
+            for ep, is_v23 in endpoints:
+                req = urllib.request.Request(
+                    f"{self.base_url}{ep}",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                    self._token = res["token"]
+                    self._is_v23 = is_v23
+                    return self._token
+                except urllib.error.HTTPError as e:
+                    last_err = e
+                    if e.code == 404:
+                        continue
+                    raise
+            if last_err:
+                raise last_err
+            raise RuntimeError("PocketBase admin auth failed")
 
     def ensure_collections(self):
         existing = self._request("GET", "/api/collections?perPage=200")
@@ -235,14 +252,19 @@ class PocketBaseClient:
         for spec in COLLECTION_SCHEMAS:
             c = by_name.get(spec["name"])
             if not c:
-                self._request("POST", "/api/collections", body=spec)
+                body = dict(spec)
+                if self._is_v23 is not False and "schema" in body:
+                    body["fields"] = body.pop("schema")
+                self._request("POST", "/api/collections", body=body)
             else:
-                existing_fnames = {f.get("name") for f in c.get("schema", [])}
+                field_key = "fields" if "fields" in c else "schema"
+                existing_fields = c.get(field_key, [])
+                existing_fnames = {f.get("name") for f in existing_fields}
                 missing_fields = [f for f in spec.get("schema", []) if f.get("name") not in existing_fnames]
                 if missing_fields:
-                    new_schema = list(c.get("schema", [])) + missing_fields
+                    new_schema = list(existing_fields) + missing_fields
                     try:
-                        self._request("PATCH", f"/api/collections/{c['id']}", body={"schema": new_schema})
+                        self._request("PATCH", f"/api/collections/{c['id']}", body={field_key: new_schema})
                     except Exception:
                         pass
 

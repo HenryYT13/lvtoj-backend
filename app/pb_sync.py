@@ -193,8 +193,12 @@ def sync_from_pocketbase(SessionLocal) -> None:
             return
 
         with SessionLocal() as db:
-            # Hydrate local SQLite from PocketBase (PocketBase is source of truth)
-            db.execute(text("PRAGMA foreign_keys=OFF"))
+            # Hydrate local SQL DB (SQLite/MySQL fail-safe) from PocketBase (PocketBase is source of truth)
+            dialect = db.bind.dialect.name if db.bind else ""
+            if dialect == "sqlite":
+                db.execute(text("PRAGMA foreign_keys=OFF"))
+            elif dialect == "mysql":
+                db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             for model_cls in (Notification, Comment, Submission, ContestParticipant, ContestProblem, ExamProblem, TestCase, Contest, Exam, Problem, User):
                 db.query(model_cls).delete()
 
