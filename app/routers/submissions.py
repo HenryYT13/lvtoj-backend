@@ -204,6 +204,10 @@ def run_sample_on_server(
         "total_tests": int(res.get("total_tests", len(samples))),
         "compile_output": res.get("compile_output", "") or "",
         "test_results": enriched,
+        "effective_memory_limit_mb": res.get("effective_memory_limit_mb"),
+        "requested_memory_limit_mb": res.get("requested_memory_limit_mb"),
+        "memory_capped": bool(res.get("memory_capped", False)),
+        "infrastructure_memory_cap_hit": bool(res.get("infrastructure_memory_cap_hit", False)),
     }
 
 
@@ -247,6 +251,10 @@ def judge_and_create_submission(
         compile_output=res.get("compile_output", "") or "",
         test_results=test_results,
         subtask_breakdown=breakdown,
+        effective_memory_limit_mb=res.get("effective_memory_limit_mb"),
+        requested_memory_limit_mb=res.get("requested_memory_limit_mb"),
+        memory_capped=bool(res.get("memory_capped", False)),
+        infrastructure_memory_cap_hit=bool(res.get("infrastructure_memory_cap_hit", False)),
     )
 
 

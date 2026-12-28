@@ -196,6 +196,7 @@ def probe_vps_judge(timeout: float = 3.0) -> Dict[str, Any]:
                 "sandbox_ready": sandbox_ready,
                 "languages": data.get("languages") or [],
                 "compiler_versions": data.get("compiler_versions") or {},
+                "compiler_notes": data.get("compiler_notes") or {},
                 "limits": data.get("limits") or {},
             }
     except Exception as e:
@@ -214,6 +215,7 @@ def probe_vps_judge(timeout: float = 3.0) -> Dict[str, Any]:
             "sandbox_ready": False,
             "languages": [],
             "compiler_versions": {},
+            "compiler_notes": {},
             "limits": {},
         }
 
@@ -333,12 +335,12 @@ def _call_vps_judge_http(
             502 if e.code >= 500 else e.code,
             f"Lỗi từ VPS Judge ({e.code}): {parsed_msg}",
         )
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             503,
             detail={
                 "code": "VPS_JUDGE_UNAVAILABLE",
-                "message": f"Không kết nối được tới máy chủ chấm bài VPS: {e}",
+                "message": "VPS judge server is currently unavailable.",
             },
         )
 
@@ -393,20 +395,43 @@ def call_judge_http(
                 _mark_healthy(node["url"])
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="ignore")
             if e.code in (502, 503, 504):
                 _mark_unhealthy(node["url"])
-                last_err = HTTPException(502, f"Lỗi từ Docker Judge {node['name']} ({e.code}): {detail or e.reason}")
+                last_err = HTTPException(
+                    502,
+                    detail={
+                        "code": "JUDGE_OFFLINE",
+                        "message": "Judge server is temporarily unavailable.",
+                    },
+                )
                 continue
-            raise HTTPException(502 if e.code >= 500 else e.code, f"Lỗi từ Docker Judge {node['name']} ({e.code}): {detail or e.reason}")
-        except Exception as e:
+            raise HTTPException(
+                502 if e.code >= 500 else e.code,
+                detail={
+                    "code": "JUDGE_ERROR",
+                    "message": "Judge server returned an error while processing the request.",
+                },
+            )
+        except Exception:
             _mark_unhealthy(node["url"])
-            last_err = HTTPException(502, f"Không kết nối được tới Docker Judge {node['name']} ({node['url']}): {e}")
+            last_err = HTTPException(
+                502,
+                detail={
+                    "code": "JUDGE_OFFLINE",
+                    "message": "Unable to reach the judge server. Please try again later.",
+                },
+            )
             continue
 
     if isinstance(last_err, HTTPException):
         raise last_err
-    raise HTTPException(502, "Tất cả các node Docker Judge đều không khả dụng.")
+    raise HTTPException(
+        502,
+        detail={
+            "code": "JUDGE_OFFLINE",
+            "message": "All judge nodes are currently unavailable.",
+        },
+    )
 
 
 def get_judge_ws_candidates() -> List[Tuple[str, Dict[str, str], str]]:

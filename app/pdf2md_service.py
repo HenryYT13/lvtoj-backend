@@ -860,15 +860,27 @@ def sanitize_markdown_output(md: str, io_filename: str = "") -> str:
     md = re.sub(r"(?<!\$)\bw\s+([ijk])\b(?!\$)", r"w_\1", md)
     md = re.sub(r"(?<!\$)\ba\s+i\s*,\s*j\b(?!\$)", r"a_{i,j}", md)
 
-    # 14. Dimensions with \times: e.g. m\times n -> $m \times n$, k\times k -> $k \times k$
+    # 14. Dimensions with \times: e.g. m\times n -> $m \times n$, k\times k -> $k \times k$ (ONLY outside existing math)
+    def _wrap_times_outside_math(m):
+        prefix = m.string[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        return f"${m.group(1)} \\times {m.group(2)}$"
+
     md = re.sub(
         r"(?<!\$)\b([a-zA-Z0-9]+)\s*\\times\s*([a-zA-Z0-9]+)\b(?!\$)",
-        lambda m: f"${m.group(1)} \\times {m.group(2)}$",
+        _wrap_times_outside_math,
         md,
     )
 
-    # 15. Isolated single equality: e.g. K = 2, K = 3
-    md = re.sub(r"(?<!\$)\b([A-Z])\s*=\s*(\d+)\b(?!\$)", r"$\1 = \2$", md)
+    # 15. Isolated single equality: e.g. K = 2, K = 3 (ONLY outside existing math)
+    def _wrap_eq_outside_math(m):
+        prefix = m.string[: m.start()]
+        if prefix.count("$") % 2 == 1:
+            return m.group(0)
+        return f"${m.group(1)} = {m.group(2)}$"
+
+    md = re.sub(r"(?<!\$)\b([A-Z])\s*=\s*(\d+)\b(?!\$)", _wrap_eq_outside_math, md)
 
     # 16. Chains with commas like 1\le m, n\le 100 or 1 \le r, a, b \le 10^3
     def _wrap_comma_chain(m):
@@ -1415,24 +1427,14 @@ Trả về DUY NHẤT một đối tượng JSON hợp lệ theo schema sau (kh�
                 continue
         return None
 
-    # Thứ tự thực thi: Nếu người dùng nhập key sk- (DeepSeek) thì ưu tiên DeepSeek,
-    # Ngược lại: Luôn ưu tiên Groq (siêu tốc 1-2s), nếu Groq lỗi hoặc hết lượt thì tự động chuyển sang DeepSeek
+    # Respect configured Admin AI provider priority (default: Groq first, DeepSeek second),
+    # unless caller explicitly supplied a DeepSeek sk- key.
+    from .ai_provider import get_provider_order
+
     user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
-    if user_prefers_deepseek:
-        res = _call_deepseek()
-        if res:
-            return res
-        print("DeepSeek không thành công, chuyển sang dùng Groq...")
-        res = _call_groq()
-        if res:
-            return res
-    else:
-        # Ưu tiên Groq trước (tốc độ siêu nhanh)
-        res = _call_groq()
-        if res:
-            return res
-        print("Groq không khả dụng hoặc chạm giới hạn, tự động chuyển sang DeepSeek AI...")
-        res = _call_deepseek()
+    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order()
+    for prov in order:
+        res = _call_deepseek() if prov == "deepseek" else _call_groq()
         if res:
             return res
 
@@ -1510,104 +1512,8 @@ def convert_pdf_to_markdown_files(
     }
 
 
-def translate_problem_to_english(title: str, statement_md: str) -> tuple[str, str]:
-    """Translate a Vietnamese CP problem title + statement_md to English using Groq/DeepSeek, preserving LaTeX and I/O."""
-    ds_key = os.getenv("DEEPSEEK_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY
-    groq_key = os.getenv("GROQ_API_KEY") or _DEFAULT_GROQ_API_KEY
-    if not ds_key and not groq_key:
-        return title, statement_md
+def translate_problem_to_english(title: str, statement_md: str, db=None) -> tuple[str, str]:
+    """Translate a Vietnamese CP problem title + statement_md to English respecting configured AI provider priority."""
+    from .ai_provider import translate_problem_with_fallback
 
-    prompt = (
-        "Translate the following Vietnamese Competitive Programming problem title and Markdown statement into natural, concise English.\n"
-        "RULES:\n"
-        "1. Preserve ALL LaTeX/KaTeX math ($...$, $$...$$) exactly.\n"
-        "2. Preserve ALL Markdown tables, sample inputs/outputs, and file names (*.INP, *.OUT) exactly.\n"
-        "3. Translate section headings naturally (Yêu cầu -> Task, Dữ liệu vào -> Input, Kết quả -> Output, Ví dụ -> Example, Giải thích -> Explanation, Giới hạn -> Constraints).\n"
-        "4. Return ONLY valid JSON: {\"title_en\": \"...\", \"statement_md_en\": \"...\"}\n\n"
-        f"Title: {title}\n\nStatement:\n{statement_md}"
-    )
-
-    def _parse_tr(content: str) -> Optional[tuple[str, str]]:
-        cleaned = re.sub(r"<think>[\s\S]*?</think>", "", content or "", flags=re.I).strip()
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.I).strip()
-        parsed = json.loads(cleaned)
-        t_en = str(parsed.get("title_en") or "").strip() or title
-        s_en = str(parsed.get("statement_md_en") or "").strip() or statement_md
-        return t_en, s_en
-
-    groq_keys = [k.strip() for k in (groq_key or "").split(",") if k.strip()]
-    ds_keys = [k.strip() for k in (ds_key or "").split(",") if k.strip()]
-
-    if groq_keys:
-        g_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
-        models = [m for m in dict.fromkeys([g_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]) if m]
-        for k in _get_rotated_keys(groq_keys):
-            for model_name in models:
-                try:
-                    payload = {
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.1,
-                        "max_tokens": 8192,
-                    }
-                    if "gpt-oss" in model_name:
-                        payload["reasoning_effort"] = "low"
-                    req = urllib.request.Request(
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {k}",
-                            "User-Agent": "Mozilla/5.0",
-                        },
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
-                    content = raw["choices"][0]["message"].get("content") or ""
-                    res = _parse_tr(content)
-                    if res:
-                        return res
-                except Exception as e:
-                    print(f"[translate_en] Groq {model_name} failed: {e}")
-                    continue
-
-    if ds_keys:
-        ds_base = (os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1").rstrip("/")
-        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        for k in _get_rotated_keys(ds_keys):
-            try:
-                payload = {
-                    "model": ds_model,
-                    "max_tokens": 8192,
-                    "thinking": {"type": "disabled"},
-                    "system": "Return ONLY valid JSON with keys title_en and statement_md_en.",
-                    "messages": [{"role": "user", "content": prompt}],
-                }
-                req = urllib.request.Request(
-                    f"{ds_base}/messages",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-api-key": k,
-                        "anthropic-version": "2023-06-01",
-                        "User-Agent": "curl/8.7.1",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=45) as resp:
-                    ds_data = json.loads(resp.read().decode("utf-8"))
-                content = ""
-                for item in ds_data.get("content", []):
-                    if item.get("type") == "text":
-                        content = item.get("text", "")
-                        break
-                res = _parse_tr(content)
-                if res:
-                    return res
-            except Exception as e:
-                print(f"[translate_en] DeepSeek failed: {e}")
-                continue
-
-    return title, statement_md
+    return translate_problem_with_fallback(title, statement_md, db=db)

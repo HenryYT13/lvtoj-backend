@@ -498,24 +498,14 @@ SCHEMA JSON TRẢ VỀ:
                 continue
         return None
 
-    # Thứ tự thực thi: Nếu người dùng nhập key sk- (DeepSeek) thì ưu tiên DeepSeek,
-    # Ngược lại: Luôn ưu tiên Groq (siêu tốc 1-2s), nếu Groq lỗi hoặc hết lượt thì tự động chuyển sang DeepSeek
+    # Respect configured Admin AI provider priority (default: Groq first, DeepSeek second),
+    # unless caller explicitly supplied a DeepSeek sk- key.
+    from .ai_provider import get_provider_order
+
     user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
-    if user_prefers_deepseek:
-        res = _call_deepseek()
-        if res:
-            return res
-        print("DeepSeek không thành công, chuyển sang dùng Groq...")
-        res = _call_groq()
-        if res:
-            return res
-    else:
-        # Ưu tiên Groq trước (tốc độ siêu nhanh)
-        res = _call_groq()
-        if res:
-            return res
-        print("Groq không khả dụng hoặc chạm giới hạn, tự động chuyển sang DeepSeek AI...")
-        res = _call_deepseek()
+    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order()
+    for prov in order:
+        res = _call_deepseek() if prov == "deepseek" else _call_groq()
         if res:
             return res
 

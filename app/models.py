@@ -442,5 +442,14 @@ class SystemSetting(Base):
     editor: Mapped[Optional[User]] = relationship()
 
 
+class TranslationCache(Base):
+    __tablename__ = "translation_cache"
+    content_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    title_en: Mapped[str] = mapped_column(String(200), default="")
+    statement_md_en: Mapped[str] = mapped_column(Text, default="")
+    provider: Mapped[str] = mapped_column(String(32), default="groq")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
 
 

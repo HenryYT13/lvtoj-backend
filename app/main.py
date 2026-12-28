@@ -302,7 +302,7 @@ def system_status():
                 return _R(e.code)
 
     services = [
-        {"name": "Backend API", "status": "ok", "latency_ms": 0, "detail": "FastAPI đang hoạt động"}
+        {"name": "Backend API", "service_key": "backend_api", "status": "ok", "latency_ms": 0, "detail_code": "service_ok", "detail": "FastAPI operational"}
     ]
 
     # SQLite check
@@ -312,19 +312,24 @@ def system_status():
             db.execute(text("SELECT 1"))
         services.append({
             "name": "SQLite Database",
+            "service_key": "sqlite_db",
             "status": "ok",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "detail": "Kết nối bình thường",
+            "detail_code": "db_ok",
+            "detail": "Database connected",
         })
-    except Exception as e:
+    except Exception:
         services.append({
             "name": "SQLite Database",
+            "service_key": "sqlite_db",
             "status": "down",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "detail": str(e)[:120],
+            "detail_code": "db_error",
+            "detail": "Database connection failed",
         })
 
     # Judge availability (Home Docker Judge pool + Temporary VPS Fallback Judge)
+    # Sanitized for public viewing: never leak internal IPs, hostnames, ports, or tokens.
     from .judge_pool import get_judge_nodes, is_vps_judging_mode, probe_vps_judge
 
     with SessionLocal() as _sdb:
@@ -333,43 +338,53 @@ def system_status():
 
     vps_probe = probe_vps_judge(timeout=3.0)
     if vps_probe["configured"] or vps_mode_enabled:
-        vps_detail = vps_probe["detail"]
-        if vps_probe["available"]:
-            vps_detail = (
-                f"{vps_detail} • Đang chạy: {vps_probe['active_jobs']}/{vps_probe['max_concurrent_jobs']}"
-                f" • Hàng đợi: {vps_probe['queued_jobs']}/{vps_probe['max_queue_size']}"
-            )
-            if vps_mode_enabled:
-                vps_detail = f"[Đang hoạt động] {vps_detail}"
+        vps_detail_code = "vps_ready" if vps_probe["available"] else (
+            "vps_not_configured" if vps_probe["status"] == "not_configured" else "vps_unavailable"
+        )
         services.append({
             "name": "VPS Judge (Fallback)",
+            "service_key": "vps_judge",
             "status": "ok" if vps_probe["available"] else ("down" if vps_probe["status"] in ("down", "not_configured") else "degraded"),
             "latency_ms": vps_probe["latency_ms"] or 0,
-            "detail": vps_detail,
+            "detail_code": vps_detail_code,
+            "active": vps_mode_enabled,
+            "active_jobs": vps_probe["active_jobs"],
+            "queued_jobs": vps_probe["queued_jobs"],
+            "max_concurrent_jobs": vps_probe["max_concurrent_jobs"],
+            "max_queue_size": vps_probe["max_queue_size"],
+            "detail": (
+                f"Sandbox ready • {vps_probe['active_jobs']}/{vps_probe['max_concurrent_jobs']} active • {vps_probe['queued_jobs']}/{vps_probe['max_queue_size']} queued"
+                if vps_probe["available"]
+                else "VPS judge currently unavailable"
+            ),
         })
 
-    judge_nodes = get_judge_nodes() or [{"name": "Docker Judge", "url": "http://127.0.0.1:2358", "token": ""}]
-    for node in judge_nodes:
+    judge_nodes = get_judge_nodes()
+    home_healthy_count = 0
+    for idx, node in enumerate(judge_nodes, 1):
         t0 = time.perf_counter()
-        label = f"Docker Judge ({node['name']})" if len(judge_nodes) > 1 else "Docker Judge"
+        label = f"Docker Judge #{idx}" if len(judge_nodes) > 1 else "Docker Judge"
         try:
             r = httpx.get(f"{node['url'].rstrip('/')}/health", timeout=3.0)
+            is_ok = r.status_code < 400
+            if is_ok:
+                home_healthy_count += 1
             services.append({
                 "name": label,
-                "status": "ok" if r.status_code < 400 else ("standby" if vps_mode_enabled else "degraded"),
+                "service_key": f"home_judge_{idx}",
+                "status": "ok" if is_ok else ("standby" if vps_mode_enabled else "degraded"),
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "detail": f"HTTP {r.status_code}" + (" (Chế độ chờ — VPS Judge đang bật)" if vps_mode_enabled else ""),
+                "detail_code": "judge_online" if is_ok else ("judge_standby" if vps_mode_enabled else "judge_degraded"),
+                "detail": "Online" if is_ok else ("Standby (VPS Judging Mode active)" if vps_mode_enabled else "Degraded"),
             })
-        except Exception as e:
+        except Exception:
             services.append({
                 "name": label,
+                "service_key": f"home_judge_{idx}",
                 "status": "standby" if vps_mode_enabled else "down",
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "detail": (
-                    f"Ngoại tuyến (Chế độ chờ — VPS Judging Mode đang bật)"
-                    if vps_mode_enabled
-                    else str(e)[:120]
-                ),
+                "detail_code": "judge_standby" if vps_mode_enabled else "judge_offline",
+                "detail": "Offline (Standby — VPS Judging Mode active)" if vps_mode_enabled else "Judge node unreachable",
             })
 
     # PocketBase check
@@ -379,17 +394,30 @@ def system_status():
         r = httpx.get(f"{pb_url.rstrip('/')}/api/health", timeout=3.0)
         services.append({
             "name": "PocketBase",
+            "service_key": "pocketbase",
             "status": "ok" if r.status_code < 400 else "degraded",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "detail_code": "service_ok" if r.status_code < 400 else "service_degraded",
             "detail": f"HTTP {r.status_code}",
         })
-    except Exception as e:
+    except Exception:
         services.append({
             "name": "PocketBase",
+            "service_key": "pocketbase",
             "status": "down",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-            "detail": str(e)[:120],
+            "detail_code": "service_unreachable",
+            "detail": "Sync service unreachable",
         })
+
+    if vps_mode_enabled:
+        active_judge_status = "online" if vps_probe["available"] else ("degraded" if vps_probe["status"] == "degraded" else "offline")
+    else:
+        active_judge_status = (
+            "online"
+            if home_healthy_count > 0 and home_healthy_count == len(judge_nodes)
+            else ("degraded" if home_healthy_count > 0 else "offline")
+        )
 
     overall = "ok"
     if any(s["status"] == "down" for s in services):
@@ -397,6 +425,7 @@ def system_status():
     return {
         "overall": overall,
         "active_judging_mode": active_judging_mode,
+        "active_judge_status": active_judge_status,
         "vps_judging_mode": vps_mode_enabled,
         "vps_judge": {
             "configured": vps_probe["configured"],
@@ -406,6 +435,10 @@ def system_status():
             "queued_jobs": vps_probe["queued_jobs"],
             "max_concurrent_jobs": vps_probe["max_concurrent_jobs"],
             "max_queue_size": vps_probe["max_queue_size"],
+            "limits": {
+                "max_run_memory_mb": (vps_probe.get("limits") or {}).get("max_run_memory_mb"),
+                "cpu_quota_pct": (vps_probe.get("limits") or {}).get("cpu_quota_pct"),
+            } if vps_probe.get("limits") else {},
         },
         "services": services,
     }

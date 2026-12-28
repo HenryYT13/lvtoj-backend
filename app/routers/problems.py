@@ -20,6 +20,7 @@ from ..auth import (
 from ..database import get_db
 from ..models import Contest, ContestParticipant, ContestProblem, Exam, ExamProblem, Problem, ProblemBookmark, ProblemNote, ProblemRevision, Submission, TestCase, User
 from ..export_service import build_problems_docx, build_themis_zip
+from ..math_utils import normalize_math_markdown
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
 from ..subtask_service import compute_subtask_assignments, get_problem_subtasks, parse_subtasks_from_statement
 from ..testgen_service import generate_tests_with_groq
@@ -133,6 +134,10 @@ def _can_see_editorial(db: Session, p: Problem, user: Optional[User], contest_id
 
 def _to_out(p: Problem, can_see_editorial: bool = True) -> ProblemOut:
     out = ProblemOut.model_validate(p)
+    if out.statement_md:
+        out.statement_md = normalize_math_markdown(out.statement_md, lang="vi")
+    if out.statement_md_en:
+        out.statement_md_en = normalize_math_markdown(out.statement_md_en, lang="en")
     out.samples = [TestCaseOut.model_validate(t) for t in p.test_cases if t.is_sample]
     if getattr(p, "editorial_md", None) and not can_see_editorial:
         out.editorial_md = None
@@ -311,10 +316,10 @@ def get_random_problem(
 def _maybe_translate_en(db: Session, p: Problem, lang: Optional[str]):
     if lang == "en" and p.statement_md and not getattr(p, "statement_md_en", None):
         try:
-            t_en, s_en = translate_problem_to_english(p.title, p.statement_md)
+            t_en, s_en = translate_problem_to_english(p.title, p.statement_md, db=db)
             if s_en and s_en != p.statement_md:
                 p.title_en = t_en
-                p.statement_md_en = s_en
+                p.statement_md_en = normalize_math_markdown(s_en, lang="en")
                 db.commit()
                 db.refresh(p)
         except Exception:
@@ -372,7 +377,7 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
     data["io_filename"] = _norm_io(data.get("io_filename"))
     if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
         try:
-            t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"])
+            t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"], db=db)
             if not data.get("title_en") and t_en:
                 data["title_en"] = t_en
             if not data.get("statement_md_en") and s_en:
@@ -567,7 +572,7 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
         data["io_filename"] = _norm_io(data.get("io_filename") or item.code)
         if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
             try:
-                t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"])
+                t_en, s_en = translate_problem_to_english(data.get("title", ""), data["statement_md"], db=db)
                 if not data.get("title_en") and t_en:
                     data["title_en"] = t_en
                 if not data.get("statement_md_en") and s_en:

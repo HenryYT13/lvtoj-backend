@@ -558,6 +558,10 @@ class SubmissionJudgeOut(SubmissionOut):
     compile_output: str = ""
     test_results: List[dict] = []
     subtask_breakdown: List[dict] = []
+    effective_memory_limit_mb: Optional[int] = None
+    requested_memory_limit_mb: Optional[int] = None
+    memory_capped: bool = False
+    infrastructure_memory_cap_hit: bool = False
 
 
 class LeaderboardRow(BaseModel):
@@ -785,9 +789,13 @@ class Login2FARequiredResponse(BaseModel):
     zalo_chat_id_masked: Optional[str] = None
 
 
-# ---- Admin Judge Settings ----
+# ---- Admin Judge & AI Settings ----
 class JudgeSettingsUpdate(BaseModel):
     vps_judging_mode: bool
+
+
+class AiSettingsUpdate(BaseModel):
+    priority: Literal["groq_first", "deepseek_first", "groq_only", "deepseek_only"]
 
 
 

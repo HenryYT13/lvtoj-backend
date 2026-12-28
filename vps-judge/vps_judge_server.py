@@ -635,6 +635,12 @@ async def health():
         "sandbox_detail": reason,
         "languages": sorted(SUPPORTED_LANGUAGES),
         "compiler_versions": _get_compiler_versions() if ok else {},
+        "compiler_notes": {
+            "gxx_family": "GCC 14.2 (Debian Trixie)",
+            "cpp26_experimental": True,
+            "missing_cpp26_headers": ["<flat_map>", "<mdspan>", "<inplace_vector>", "<debugging>", "<linalg>"],
+            "note": "GCC 14.2 supports -std=c++26 and static linking (-static), but experimental C++26 library headers added in GCC 15/16 are unavailable.",
+        },
         "active_jobs": q["active_jobs"],
         "queued_jobs": q["queued_jobs"],
         "max_concurrent_jobs": q["max_concurrent_jobs"],
@@ -692,7 +698,9 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
     _acquire_slot_or_503()
     workdir = tempfile.mkdtemp(prefix="lvtoj_vps_judge_")
     try:
-        effective_mem_mb = max(64, min(int(body.memory_limit_mb or MAX_RUN_MEMORY_MB), MAX_RUN_MEMORY_MB))
+        requested_mem_mb = int(body.memory_limit_mb or MAX_RUN_MEMORY_MB)
+        effective_mem_mb = max(64, min(requested_mem_mb, MAX_RUN_MEMORY_MB))
+        memory_capped = requested_mem_mb > effective_mem_mb
         clamped_tl_ms = max(200, min(int(body.time_limit_ms or 1000), MAX_TIME_LIMIT_MS))
 
         if body.language in CPP_STANDARDS:
@@ -844,6 +852,7 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
             finally:
                 shutil.rmtree(run_dir, ignore_errors=True)
 
+        infra_cap_hit = memory_capped and any(tr.get("verdict") == "MLE" for tr in test_results)
         return {
             "verdict": overall_verdict,
             "execution_time_ms": max_time_ms,
@@ -851,6 +860,10 @@ def run_judge(body: JudgeRequest, x_judge_token: Optional[str] = Header(default=
             "total_tests": len(body.test_cases),
             "compile_output": "",
             "test_results": test_results,
+            "effective_memory_limit_mb": effective_mem_mb,
+            "requested_memory_limit_mb": requested_mem_mb,
+            "memory_capped": memory_capped,
+            "infrastructure_memory_cap_hit": infra_cap_hit,
         }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
