@@ -442,11 +442,11 @@ def delete_problem(pid: str, db: Session = Depends(get_db), _: User = Depends(re
 
 @router.post("/{pid}/rejudge")
 def rejudge_problem(pid: str, db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    from .. import config
+    from ..judge_pool import has_active_judge_configured
     from .submissions import start_rejudge_batch
 
-    if not config.JUDGE_SERVER_URL:
-        raise HTTPException(501, "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.")
+    if not has_active_judge_configured(db):
+        raise HTTPException(501, "Máy chủ chấm bài chưa được cấu hình.")
     p = _get(db, pid)
     sub_ids = list(db.scalars(select(Submission.id).where(Submission.problem_id == p.id).order_by(Submission.id.asc())).all())
     if sub_ids:

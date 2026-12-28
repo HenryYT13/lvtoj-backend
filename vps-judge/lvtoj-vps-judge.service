@@ -1,0 +1,35 @@
+[Unit]
+Description=LVTOJ Temporary VPS Isolated Judge Worker
+After=network.target
+
+[Service]
+Type=simple
+User=lvtoj-judge
+Group=lvtoj-judge
+WorkingDirectory=/opt/lvtoj-vps-judge
+EnvironmentFile=/etc/lvtoj-vps-judge.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/lvtoj-vps-judge/.venv/bin/uvicorn vps_judge_server:app --host 127.0.0.1 --port 9001 --workers 1
+
+# cgroups v2 delegation so worker creates per-job cpu/memory/pids cgroups
+Delegate=cpu memory pids
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+
+# Hard outer resource caps protecting Caddy, lvtoj-backend, and host OS (1 vCPU / 1 GB RAM)
+CPUQuota=75%
+MemoryMax=450M
+MemorySwapMax=0
+TasksMax=96
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
+
+Restart=always
+RestartSec=3s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

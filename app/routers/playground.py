@@ -10,7 +10,15 @@ from .. import config
 from ..auth import get_current_user, get_optional_user, is_user_temp_locked, require_not_temp_locked
 from ..database import get_db
 from ..discord_notify import format_user_label, notify_discord
-from ..judge_pool import call_judge_http, get_judge_nodes, get_judge_ws_candidates
+from ..judge_pool import (
+    call_judge_http,
+    get_active_judge_mode,
+    get_judge_nodes,
+    get_judge_ws_candidates,
+    has_active_judge_configured,
+    is_vps_judging_mode,
+    probe_vps_judge,
+)
 from ..models import User
 from ..schemas import PlaygroundRunOut, PlaygroundRunRequest
 
@@ -30,28 +38,38 @@ PLAYGROUND_LANGUAGES = [
 
 
 @router.get("/languages")
-def get_playground_languages():
-    """Return supported playground languages and live compiler versions from the Docker Judge Server pool."""
+def get_playground_languages(db: Session = Depends(get_db)):
+    """Return supported playground languages and live compiler versions from the active judge."""
     versions = {}
     judge_available = False
-    nodes = get_judge_nodes()
-    healthy_nodes = 0
-    for node in nodes:
-        try:
-            req = urllib.request.Request(f"{node['url']}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("status") == "ok":
-                    healthy_nodes += 1
-                    judge_available = True
-                    if not versions:
-                        versions = data.get("compiler_versions") or {}
-        except Exception:
-            continue
+    active_mode = get_active_judge_mode(db)
+    if active_mode == "vps":
+        vps = probe_vps_judge(timeout=4.0)
+        judge_available = bool(vps["available"])
+        total_nodes = 1 if vps["configured"] else 0
+        healthy_nodes = 1 if judge_available else 0
+        versions = vps.get("compiler_versions") or {}
+    else:
+        nodes = get_judge_nodes()
+        total_nodes = len(nodes)
+        healthy_nodes = 0
+        for node in nodes:
+            try:
+                req = urllib.request.Request(f"{node['url']}/health", method="GET")
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if data.get("status") == "ok":
+                        healthy_nodes += 1
+                        judge_available = True
+                        if not versions:
+                            versions = data.get("compiler_versions") or {}
+            except Exception:
+                continue
 
     return {
+        "active_mode": active_mode,
         "judge_available": judge_available,
-        "total_nodes": len(nodes),
+        "total_nodes": total_nodes,
         "healthy_nodes": healthy_nodes,
         "languages": [
             {
@@ -66,12 +84,22 @@ def get_playground_languages():
 @router.post("/run", response_model=PlaygroundRunOut)
 def run_playground_code(
     body: PlaygroundRunRequest,
+    db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Execute arbitrary code with custom stdin on the Docker Judge Server pool without creating any submission."""
+    """Execute arbitrary code with custom stdin on the active judge without creating any submission."""
     require_not_temp_locked(user)
 
-    if not get_judge_nodes():
+    mode = get_active_judge_mode(db)
+    if not has_active_judge_configured(db):
+        if mode == "vps":
+            raise HTTPException(
+                503,
+                detail={
+                    "code": "VPS_JUDGE_NOT_CONFIGURED",
+                    "message": "VPS Judging Mode đang bật nhưng máy chủ chấm bài VPS (VPS_JUDGE_URL) chưa được cấu hình.",
+                },
+            )
         raise HTTPException(
             501,
             detail={
@@ -89,7 +117,7 @@ def run_playground_code(
         "time_limit_ms": body.time_limit_ms,
         "memory_limit_mb": body.memory_limit_mb,
     }
-    result = call_judge_http("/run", payload, method="POST", timeout=30)
+    result = call_judge_http("/run", payload, method="POST", timeout=60 if mode == "vps" else 30, db=db, mode=mode)
     notify_discord(
         "💻 Chạy Code Playground",
         color=0x06B6D4,
@@ -119,6 +147,14 @@ async def playground_interactive_ws(
         return
 
     await websocket.accept()
+    if is_vps_judging_mode(db):
+        await websocket.send_json({
+            "type": "error",
+            "message": "Interactive Terminal tạm ngưng khi hệ thống đang chạy ở VPS Judging Mode để đảm bảo tài nguyên chấm bài. Vui lòng dùng nút Chạy code (stdin).",
+        })
+        await websocket.close()
+        return
+
     candidates = get_judge_ws_candidates()
     if not candidates:
         await websocket.send_json({"type": "error", "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL / JUDGE_NODES) chưa được cấu hình."})

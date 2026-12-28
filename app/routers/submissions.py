@@ -9,7 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from .. import config
-from ..judge_pool import call_judge_http, get_judge_nodes
+from ..judge_pool import (
+    call_judge_http,
+    get_active_judge_mode,
+    get_judge_nodes,
+    has_active_judge_configured,
+    is_vps_judging_mode,
+)
 from ..auth import (
     get_current_user,
     get_dt_lvt_locked_problem_ids,
@@ -67,8 +73,23 @@ def _out(s: Submission, detail: bool = False):
     return SubmissionOut(**data)
 
 
-def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: Optional[List] = None) -> dict:
-    if not get_judge_nodes():
+def _call_docker_judge(
+    p: Problem,
+    language: str,
+    source_code: str,
+    test_cases: Optional[List] = None,
+    db: Optional[Session] = None,
+) -> dict:
+    mode = get_active_judge_mode(db)
+    if not has_active_judge_configured(db):
+        if mode == "vps":
+            raise HTTPException(
+                503,
+                detail={
+                    "code": "VPS_JUDGE_NOT_CONFIGURED",
+                    "message": "VPS Judging Mode đang bật nhưng máy chủ chấm bài VPS (VPS_JUDGE_URL) chưa được cấu hình.",
+                },
+            )
         raise HTTPException(
             501,
             detail={
@@ -92,7 +113,7 @@ def _call_docker_judge(p: Problem, language: str, source_code: str, test_cases: 
             for tc in tcs
         ],
     }
-    return call_judge_http("/judge", payload, method="POST", timeout=60)
+    return call_judge_http("/judge", payload, method="POST", timeout=120 if mode == "vps" else 60, db=db, mode=mode)
 
 
 _VERDICT_COLORS = {
@@ -150,7 +171,7 @@ def run_sample_on_server(
     if not samples and (p.sample_input or p.sample_output):
         samples = [{"id": 0, "input_data": p.sample_input or "", "expected_output": p.sample_output or ""}]
 
-    res = _call_docker_judge(p, body.language, body.source_code, test_cases=samples)
+    res = _call_docker_judge(p, body.language, body.source_code, test_cases=samples, db=db)
     enriched = []
     for idx, r in enumerate(res.get("test_results", [])):
         tc = samples[idx] if idx < len(samples) else None
@@ -198,7 +219,7 @@ def judge_and_create_submission(
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, body.contest_id)
 
-    res = _call_docker_judge(p, body.language, body.source_code)
+    res = _call_docker_judge(p, body.language, body.source_code, db=db)
     test_results = res.get("test_results", []) or []
     score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
     s = Submission(
@@ -241,9 +262,9 @@ def create_submission(
         raise HTTPException(404, "Problem not found")
     _check_access(db, p, user, body.contest_id)
 
-    # Khi Docker Judge Server được bật, KHÔNG chấp nhận verdict tự báo từ client (chống fake AC qua curl)
-    if config.JUDGE_SERVER_URL:
-        res = _call_docker_judge(p, body.language, body.source_code)
+    # Khi Server Judge (Docker hoặc VPS Judging Mode) được bật, KHÔNG chấp nhận verdict tự báo từ client (chống fake AC qua curl)
+    if is_vps_judging_mode(db) or bool(get_judge_nodes()):
+        res = _call_docker_judge(p, body.language, body.source_code, db=db)
         test_results = res.get("test_results", []) or []
         score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
         s = Submission(
@@ -462,7 +483,7 @@ def _rejudge_submission_obj(db: Session, s: Submission) -> bool:
     p = s.problem or db.get(Problem, s.problem_id)
     if not p:
         return False
-    res = _call_docker_judge(p, s.language, s.source_code)
+    res = _call_docker_judge(p, s.language, s.source_code, db=db)
     test_results = res.get("test_results", []) or []
     score, breakdown = evaluate_subtasks(p, list(p.test_cases or []), test_results)
     s.verdict = res.get("verdict", "RTE")

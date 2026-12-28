@@ -785,4 +785,10 @@ class Login2FARequiredResponse(BaseModel):
     zalo_chat_id_masked: Optional[str] = None
 
 
+# ---- Admin Judge Settings ----
+class JudgeSettingsUpdate(BaseModel):
+    vps_judging_mode: bool
+
+
+
 

@@ -432,4 +432,15 @@ class PrivacyRequest(Base):
     user: Mapped[Optional[User]] = relationship()
 
 
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+
+    editor: Mapped[Optional[User]] = relationship()
+
+
+
 

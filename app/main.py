@@ -7,7 +7,7 @@ from sqlalchemy import text
 from .config import CORS_ORIGINS
 from .database import Base, SessionLocal, engine
 from .pb_sync import attach_pb_listeners, sync_from_pocketbase
-from .routers import auth, backup, comments, contests, discord, exams, leaderboard, notifications, playground, problems, submissions, users
+from .routers import auth, backup, comments, contests, discord, exams, leaderboard, notifications, playground, problems, settings, submissions, users
 
 # Create new tables
 Base.metadata.create_all(bind=engine)
@@ -271,7 +271,7 @@ async def add_no_cache_headers(request, call_next):
             response.headers["Vary"] = f"{vary}, Authorization".strip(", ")
     return response
 
-for r in (auth, backup, problems, contests, exams, submissions, leaderboard, users, comments, playground, discord, notifications):
+for r in (auth, backup, problems, contests, exams, submissions, leaderboard, users, comments, playground, discord, notifications, settings):
     app.include_router(r.router)
 
 
@@ -324,8 +324,30 @@ def system_status():
             "detail": str(e)[:120],
         })
 
-    # Docker Judge check (multi-node pool)
-    from .judge_pool import get_judge_nodes
+    # Judge availability (Home Docker Judge pool + Temporary VPS Fallback Judge)
+    from .judge_pool import get_judge_nodes, is_vps_judging_mode, probe_vps_judge
+
+    with SessionLocal() as _sdb:
+        vps_mode_enabled = is_vps_judging_mode(_sdb)
+    active_judging_mode = "vps" if vps_mode_enabled else "home"
+
+    vps_probe = probe_vps_judge(timeout=3.0)
+    if vps_probe["configured"] or vps_mode_enabled:
+        vps_detail = vps_probe["detail"]
+        if vps_probe["available"]:
+            vps_detail = (
+                f"{vps_detail} • Đang chạy: {vps_probe['active_jobs']}/{vps_probe['max_concurrent_jobs']}"
+                f" • Hàng đợi: {vps_probe['queued_jobs']}/{vps_probe['max_queue_size']}"
+            )
+            if vps_mode_enabled:
+                vps_detail = f"[Đang hoạt động] {vps_detail}"
+        services.append({
+            "name": "VPS Judge (Fallback)",
+            "status": "ok" if vps_probe["available"] else ("down" if vps_probe["status"] in ("down", "not_configured") else "degraded"),
+            "latency_ms": vps_probe["latency_ms"] or 0,
+            "detail": vps_detail,
+        })
+
     judge_nodes = get_judge_nodes() or [{"name": "Docker Judge", "url": "http://127.0.0.1:2358", "token": ""}]
     for node in judge_nodes:
         t0 = time.perf_counter()
@@ -334,16 +356,20 @@ def system_status():
             r = httpx.get(f"{node['url'].rstrip('/')}/health", timeout=3.0)
             services.append({
                 "name": label,
-                "status": "ok" if r.status_code < 400 else "degraded",
+                "status": "ok" if r.status_code < 400 else ("standby" if vps_mode_enabled else "degraded"),
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "detail": f"HTTP {r.status_code} ({node['url']})",
+                "detail": f"HTTP {r.status_code}" + (" (Chế độ chờ — VPS Judge đang bật)" if vps_mode_enabled else ""),
             })
         except Exception as e:
             services.append({
                 "name": label,
-                "status": "down",
+                "status": "standby" if vps_mode_enabled else "down",
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "detail": str(e)[:120],
+                "detail": (
+                    f"Ngoại tuyến (Chế độ chờ — VPS Judging Mode đang bật)"
+                    if vps_mode_enabled
+                    else str(e)[:120]
+                ),
             })
 
     # PocketBase check
@@ -368,7 +394,21 @@ def system_status():
     overall = "ok"
     if any(s["status"] == "down" for s in services):
         overall = "degraded"
-    return {"overall": overall, "services": services}
+    return {
+        "overall": overall,
+        "active_judging_mode": active_judging_mode,
+        "vps_judging_mode": vps_mode_enabled,
+        "vps_judge": {
+            "configured": vps_probe["configured"],
+            "available": vps_probe["available"],
+            "status": vps_probe["status"],
+            "active_jobs": vps_probe["active_jobs"],
+            "queued_jobs": vps_probe["queued_jobs"],
+            "max_concurrent_jobs": vps_probe["max_concurrent_jobs"],
+            "max_queue_size": vps_probe["max_queue_size"],
+        },
+        "services": services,
+    }
 
 
 def _scheduler_loop():

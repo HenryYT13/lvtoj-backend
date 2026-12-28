@@ -57,6 +57,8 @@ JUDGE_SERVER_URL = _RAW_JUDGE_URL.split(",")[0].strip().rstrip("/") if _RAW_JUDG
     JUDGE_NODES.split(",")[0].split("|")[0].strip().rstrip("/") if JUDGE_NODES and not JUDGE_NODES.startswith("[") else ""
 )
 JUDGE_API_TOKEN = os.getenv("JUDGE_API_TOKEN", "").strip()
+VPS_JUDGE_URL = os.getenv("VPS_JUDGE_URL", "").strip().rstrip("/")
+VPS_JUDGE_TOKEN = os.getenv("VPS_JUDGE_TOKEN", "").strip()
 POCKETBASE_URL = os.getenv("POCKETBASE_URL", "").strip().rstrip("/")
 POCKETBASE_ADMIN_EMAIL = os.getenv("POCKETBASE_ADMIN_EMAIL", "").strip()
 POCKETBASE_ADMIN_PASSWORD = os.getenv("POCKETBASE_ADMIN_PASSWORD", "").strip()

@@ -268,13 +268,14 @@ def leave_contest(
             total = len(p.test_cases or [])
             score_val = None
             subtask_json = None
-            if config.JUDGE_SERVER_URL:
+            from ..judge_pool import has_active_judge_configured
+            if has_active_judge_configured(db):
                 try:
                     import json as _json
                     from .submissions import _call_docker_judge
                     from ..subtask_service import evaluate_subtasks
 
-                    res = _call_docker_judge(p, language, source_code)
+                    res = _call_docker_judge(p, language, source_code, db=db)
                     verdict = res.get("verdict", "RTE")
                     v_source = "server"
                     exec_ms = int(res.get("execution_time_ms", 0))
@@ -345,10 +346,11 @@ def rejudge_contest(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
+    from ..judge_pool import has_active_judge_configured
     from .submissions import start_rejudge_batch
 
-    if not config.JUDGE_SERVER_URL:
-        raise HTTPException(501, "Máy chủ chấm bài Docker (JUDGE_SERVER_URL) chưa được cấu hình.")
+    if not has_active_judge_configured(db):
+        raise HTTPException(501, "Máy chủ chấm bài chưa được cấu hình.")
     c = _get_contest(db, cid)
     sub_ids = list(db.scalars(select(Submission.id).where(Submission.contest_id == c.id).order_by(Submission.id.asc())).all())
     if sub_ids:
