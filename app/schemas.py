@@ -576,9 +576,11 @@ class LeaderboardRow(BaseModel):
 # ---- AI Test Generator ----
 class GenerateTestsRequest(BaseModel):
     statement_md: str
-    count: int = Field(default=40, ge=1, le=50)
+    count: Optional[int] = Field(default=None, ge=1, le=100)
     custom_prompt: Optional[str] = None
     api_key: Optional[str] = None
+    problem_id: Optional[int] = None
+    preserve_existing_tests: bool = False
 
 
 class GeneratedTestCase(BaseModel):
@@ -586,24 +588,49 @@ class GeneratedTestCase(BaseModel):
     expected_output: str
     is_sample: bool = False
     note: Optional[str] = None
+    category: Optional[str] = None
     subtask: Optional[int] = None
     integrity_status: str = "UNVERIFIED"
     validation_detail: Optional[str] = None
 
 
 class GenerateTestsResponse(BaseModel):
+    status: str = "completed"  # completed | incomplete | failed
+    job_id: Optional[int] = None
+    requested_count: int = 40
+    generated_candidates_count: int = 0
+    verified_count: int = 0
+    rejected_count: int = 0
+    duplicate_count: int = 0
+    remaining_count: int = 0
+    can_resume: bool = False
     count: int
     tests: List[GeneratedTestCase]
     subtasks: List[dict] = []
     verification_status: str = "UNVERIFIED"
     requires_admin_review: bool = True
-    rejected_count: int = 0
     brute_verified: bool = False
     reference_solution_code: Optional[str] = None
     brute_solution_code: Optional[str] = None
     validator_code: Optional[str] = None
+    generator_code: Optional[str] = None
     constraints_json: Optional[str] = None
     verification_notes: List[str] = []
+
+
+class CreateTestGenJobRequest(BaseModel):
+    statement_md: str
+    count: Optional[int] = Field(default=None, ge=1, le=100)
+    custom_prompt: Optional[str] = None
+    api_key: Optional[str] = None
+    problem_id: Optional[int] = None
+    preserve_existing_tests: bool = False
+    synchronous: bool = False
+
+
+class PublishTestGenJobRequest(BaseModel):
+    approve_contest_changes: bool = False
+    rejudge_affected: bool = True
 
 
 # ==========================================

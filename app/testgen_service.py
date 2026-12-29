@@ -1,52 +1,75 @@
-"""Verified Test Case Generation Pipeline for LVT Judge.
+"""Verified Adaptive Test Case Generation Pipeline for LVT Judge.
 
-Pipeline architecture:
-  Problem statement -> Constraints extraction -> Input generation ->
-  Input validation -> Reference execution -> Independent verification -> Test publication.
+Enforces the strict completion invariant:
+  Default requested count = 40 (config.DEFAULT_TEST_COUNT).
+  Successful generation = EXACTLY `requested_count` independently verified,
+  distinct, constraint-valid test cases. Anything less is marked INCOMPLETE
+  or FAILED — never silently reported as SUCCESS.
 
-Mandatory invariants:
-- Never trust AI-generated expected outputs directly.
-- Never execute untrusted AI code directly on the backend host (always uses the
-  existing sandboxed Docker Judge or VPS Judge worker).
-- Validate generated inputs against extracted constraints/validator; reject invalid
-  or duplicate inputs instead of silently padding duplicates.
-- Cross-check the reference solution against an independent brute-force solution
-  on small/boundary inputs whenever feasible.
-- If verification is inconclusive or the judge is offline, mark tests UNVERIFIED
-  and require explicit admin review (never fabricate outputs or silently publish as verified).
-- Provider-independent: respects Admin AI Provider Priority (Groq / DeepSeek fallback).
+Architecture:
+  Problem statement -> Constraints & spec extraction (validator, reference,
+  brute-force, optional programmatic generator) -> Adaptive batch generation
+  (5-10 tests/batch + sandboxed programmatic generator) -> Deduplication &
+  sandboxed validation/execution per batch -> Persistent staging after every
+  batch -> Exact coverage-preserving selection -> Atomic publication with
+  contest staging & rollback history.
 """
 
+from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 import re
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import config
 from .ai_provider import get_provider_order
 from .config import (
     DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
     DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
     DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+    DEFAULT_TEST_COUNT,
     GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
     GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+    MAX_TEST_COUNT,
+    TESTGEN_BATCH_SIZE_MAX,
+    TESTGEN_BATCH_SIZE_MIN,
+    TESTGEN_MAX_ATTEMPTS,
+    TESTGEN_MAX_BATCH_ROUNDS,
 )
+from .judge_pool import call_judge_http, has_active_judge_configured
+from .models import Problem, ProblemRevision, TestCase, TestGenerationJob, TestRepairRevision
 from .pdf2md_service import strip_student_pii, validate_no_remaining_pii
+from .subtask_service import compute_subtask_assignments, parse_subtasks_from_statement
 from .test_integrity_service import (
     JudgeOfflineError,
     check_constraints_json,
     compare_outputs_exact,
+    compute_problem_integrity_hash,
+    has_official_active_or_finalized_contest,
     normalize_text,
+    queue_targeted_rejudge_for_problem,
     run_batch_in_sandbox,
     validate_input_with_code,
 )
 
 _groq_key_idx = 0
 _key_lock = threading.Lock()
+
+TEST_CATEGORIES = (
+    "basic",
+    "boundary",
+    "special",
+    "random",
+    "max_constraint",
+    "anti_greedy",
+)
 
 
 def _get_rotated_keys(keys: List[str]) -> List[str]:
@@ -57,6 +80,87 @@ def _get_rotated_keys(keys: List[str]) -> List[str]:
         start_idx = _groq_key_idx % len(keys)
         _groq_key_idx += 1
     return keys[start_idx:] + keys[:start_idx]
+
+
+def _input_hash(inp: str) -> str:
+    return hashlib.sha256(normalize_text(inp).encode("utf-8")).hexdigest()
+
+
+def resolve_requested_test_count(
+    count: Optional[int] = None,
+    custom_prompt: Optional[str] = None,
+) -> Tuple[int, bool]:
+    """Single source of truth for requested test count.
+
+    Returns `(resolved_count, explicit_override)`:
+    - Defaults to `DEFAULT_TEST_COUNT` (40).
+    - Preserves explicit administrator overrides (`count` passed explicitly or stated in `custom_prompt`).
+    """
+    explicit = False
+    resolved = DEFAULT_TEST_COUNT
+
+    if count is not None:
+        resolved = max(1, min(int(count), MAX_TEST_COUNT))
+        explicit = resolved != DEFAULT_TEST_COUNT
+
+    if custom_prompt and custom_prompt.strip():
+        m = re.search(r"(?:gen|tạo|sinh|lấy|làm|cho|yêu cầu)\s*(\d+)\s*test", custom_prompt, re.IGNORECASE)
+        if not m:
+            m = re.search(r"(\d+)\s*(?:bộ\s*)?test(?:case)?", custom_prompt, re.IGNORECASE)
+        if m:
+            try:
+                extracted = int(m.group(1))
+                if 1 <= extracted <= MAX_TEST_COUNT:
+                    resolved = extracted
+                    explicit = resolved != DEFAULT_TEST_COUNT
+            except Exception:
+                pass
+
+    return resolved, explicit
+
+
+def _recover_partial_tests_from_truncated_json(raw_text: str) -> Dict[str, Any]:
+    """If an LLM response was truncated mid-array, safely recover only complete, valid
+    JSON test objects appearing before the truncation point (never partial/broken inputs).
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+
+    recovered: Dict[str, Any] = {}
+    # Try recovering top-level string fields if present before truncation
+    for field in ("validator_py", "solution_py", "brute_py", "generator_py"):
+        m = re.search(rf'"{field}"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+        if m:
+            try:
+                recovered[field] = json.loads(f'"{m.group(1)}"')
+            except Exception:
+                pass
+
+    m_tests = re.search(r'"(?:tests|inputs)"\s*:\s*\[', text)
+    if not m_tests:
+        return recovered
+
+    pos = m_tests.end()
+    n = len(text)
+    items: List[Any] = []
+    decoder = json.JSONDecoder(strict=False)
+    while pos < n:
+        while pos < n and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or text[pos] == "]":
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(text, pos)
+            items.append(obj)
+            pos = end_pos
+        except Exception:
+            break
+
+    if items:
+        recovered["tests"] = items
+        recovered["_truncated_recovered"] = True
+    return recovered
 
 
 def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -86,11 +190,13 @@ def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
                 return {"tests": parsed}
         except Exception:
             continue
-    return None
+
+    partial = _recover_partial_tests_from_truncated_json(cleaned)
+    return partial if partial else None
 
 
 def _parse_bundle_from_text(raw_text: str) -> Dict[str, Any]:
-    """Parse AI-generated test bundle (constraints, validator, reference, brute, inputs).
+    """Parse AI-generated test bundle (constraints, validator, reference, brute, generator, inputs).
 
     AI-supplied expected_output values are ONLY kept as untrusted sample hints when
     `is_sample=True` for cross-checking against the problem statement; non-sample
@@ -103,24 +209,37 @@ def _parse_bundle_from_text(raw_text: str) -> Dict[str, Any]:
 
     parsed_inputs: List[Dict[str, Any]] = []
     seen_inputs = set()
+    duplicates_in_bundle = 0
     for item in raw_tests:
         if isinstance(item, str):
             inp = item.replace("\r\n", "\n").strip()
             sample_hint = ""
             is_sample = False
             note = ""
+            category = "basic"
+            subtask = None
         elif isinstance(item, dict):
-            inp = str(item.get("input_data", "")).replace("\r\n", "\n").strip()
-            sample_hint = str(item.get("sample_expected_output", item.get("expected_output", ""))).replace("\r\n", "\n").strip()
+            inp = str(item.get("input_data", item.get("input", ""))).replace("\r\n", "\n").strip()
+            sample_hint = str(
+                item.get("sample_expected_output", item.get("expected_output", item.get("output", "")))
+            ).replace("\r\n", "\n").strip()
             is_sample = bool(item.get("is_sample", False))
             note = str(item.get("note", "")).strip()
+            cat_raw = str(item.get("category", "")).strip().lower()
+            category = cat_raw if cat_raw in TEST_CATEGORIES else ("basic" if is_sample else "random")
+            subtask = item.get("subtask")
+            if subtask is not None:
+                try:
+                    subtask = int(subtask)
+                except Exception:
+                    subtask = None
         else:
             continue
         if not inp:
             continue
         norm_in = normalize_text(inp)
         if norm_in in seen_inputs:
-            # Never silently emit duplicate test cases
+            duplicates_in_bundle += 1
             continue
         seen_inputs.add(norm_in)
         parsed_inputs.append({
@@ -128,6 +247,8 @@ def _parse_bundle_from_text(raw_text: str) -> Dict[str, Any]:
             "sample_hint_output": sample_hint if is_sample else "",
             "is_sample": is_sample,
             "note": note,
+            "category": category,
+            "subtask": subtask,
         })
 
     constraints = obj.get("constraints")
@@ -135,41 +256,237 @@ def _parse_bundle_from_text(raw_text: str) -> Dict[str, Any]:
     return {
         "constraints_json": constraints_json,
         "validator_py": str(obj.get("validator_py") or "").strip(),
-        "solution_py": str(obj.get("solution_py") or "").strip(),
-        "brute_py": str(obj.get("brute_py") or "").strip(),
+        "solution_py": str(obj.get("solution_py") or obj.get("reference_solution_py") or "").strip(),
+        "brute_py": str(obj.get("brute_py") or obj.get("brute_solution_py") or "").strip(),
+        "generator_py": str(obj.get("generator_py") or "").strip(),
         "inputs": parsed_inputs,
+        "duplicates_in_bundle": duplicates_in_bundle,
+        "truncated_recovered": bool(obj.get("_truncated_recovered")),
     }
+
+
+def _invoke_ai_text(
+    prompt: str,
+    *,
+    api_key: Optional[str] = None,
+    db: Optional[Session] = None,
+    max_tokens: int = 8192,
+) -> Optional[str]:
+    """Call configured AI providers respecting Admin AI Provider Priority (Groq / DeepSeek fallback)."""
+    key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROQ_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY or _DEFAULT_GROQ_API_KEY
+    if not key:
+        raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
+
+    def _collect_groq_keys():
+        all_raw = f"{key or ''},{os.getenv('GROQ_API_KEY', '')},{os.getenv('DEEPSEEK_API_KEY', '')},{_DEFAULT_GROQ_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("gsk_") and s not in found:
+                found.append(s)
+        return found
+
+    def _collect_deepseek_keys():
+        all_raw = f"{key or ''},{os.getenv('DEEPSEEK_API_KEY', '')},{os.getenv('GROQ_API_KEY', '')},{_DEFAULT_DEEPSEEK_API_KEY}"
+        found = []
+        for token in all_raw.split(","):
+            s = token.strip()
+            if s and s.startswith("sk-") and s not in found:
+                found.append(s)
+        return found
+
+    def _call_deepseek() -> Optional[str]:
+        ds_keys = _get_rotated_keys(_collect_deepseek_keys())
+        if not ds_keys:
+            return None
+        ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
+        ds_url = ds_base.rstrip("/") + "/messages"
+        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
+        for cur_ds_key in ds_keys:
+            try:
+                ds_payload = {
+                    "model": ds_model,
+                    "max_tokens": max_tokens,
+                    "thinking": {"type": "disabled"},
+                    "system": "Return ONLY a valid JSON object matching the requested schema.",
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                ds_req = urllib.request.Request(
+                    ds_url,
+                    data=json.dumps(ds_payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": cur_ds_key,
+                        "anthropic-version": "2023-06-01",
+                        "User-Agent": "curl/8.7.1",
+                    },
+                )
+                with urllib.request.urlopen(ds_req, timeout=90) as resp:
+                    ds_data = json.loads(resp.read().decode("utf-8"))
+                    for item in ds_data.get("content", []):
+                        if item.get("type") == "text" and item.get("text", "").strip():
+                            return item.get("text", "")
+            except Exception:
+                continue
+        return None
+
+    def _call_groq() -> Optional[str]:
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
+        candidates = []
+        for m in [configured_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]:
+            if m and m not in candidates:
+                candidates.append(m)
+        groq_keys = _get_rotated_keys(_collect_groq_keys())
+        if not groq_keys:
+            return None
+        for current_key in groq_keys:
+            for model_name in candidates:
+                payload: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.25,
+                    "max_tokens": max_tokens,
+                }
+                if "gpt-oss" in model_name:
+                    payload["reasoning_effort"] = "low"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {current_key}",
+                        "User-Agent": "Mozilla/5.0",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=75) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        choice = data["choices"][0]
+                        text = choice.get("message", {}).get("content") or choice.get("message", {}).get("reasoning") or ""
+                        if text.strip():
+                            return text
+                except Exception:
+                    continue
+        return None
+
+    user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
+    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order(db)
+
+    for prov in order:
+        raw = _call_deepseek() if prov == "deepseek" else _call_groq()
+        if raw and raw.strip():
+            return raw
+    return None
+
+
+def _run_programmatic_generator_in_sandbox(
+    generator_py: str,
+    *,
+    needed: int,
+    seed_offset: int = 1,
+    subtasks: Optional[List[Dict[str, Any]]] = None,
+    db: Optional[Session] = None,
+) -> List[Dict[str, Any]]:
+    """Run an AI-authored Python input generator inside the sandboxed judge worker
+    (never on the host!) to programmatically synthesize diverse boundary, special,
+    randomized, anti-greedy, and maximum-constraint test cases.
+    """
+    if not generator_py or not generator_py.strip() or needed <= 0:
+        return []
+    if not has_active_judge_configured(db):
+        return []
+
+    plan: List[Tuple[str, int, Optional[int]]] = []
+    sub_ids = [int(s.get("id", idx + 1)) for idx, s in enumerate(subtasks or [])] or [None]
+    gen_count = min(max(needed + 4, 8), 48)
+    for idx in range(gen_count):
+        cat = TEST_CATEGORIES[idx % len(TEST_CATEGORIES)]
+        sub = sub_ids[idx % len(sub_ids)]
+        plan.append((cat, seed_offset + idx, sub))
+
+    runner_code = (
+        f"{generator_py}\n\n"
+        "import json as _json, sys as _sys\n"
+        "_plan = _json.loads(_sys.stdin.read())\n"
+        "_out = []\n"
+        "for _cat, _seed, _sub in _plan:\n"
+        "    try:\n"
+        "        _res = generate_case(_cat, _seed)\n"
+        "        if isinstance(_res, str) and _res.strip():\n"
+        "            _out.append({'input_data': _res.strip(), 'category': _cat, 'subtask': _sub, 'note': f'Programmatic {_cat} #{_seed}'})\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print(_json.dumps(_out, ensure_ascii=False))\n"
+    )
+    try:
+        res = call_judge_http(
+            "/run",
+            {
+                "language": "python3",
+                "source_code": runner_code,
+                "stdin": json.dumps(plan),
+                "time_limit_ms": 4000,
+                "memory_limit_mb": 256,
+            },
+            timeout=20,
+            db=db,
+        )
+        if res.get("status") != "OK" or not (res.get("stdout") or "").strip():
+            return []
+        parsed = json.loads(res["stdout"])
+        if not isinstance(parsed, list):
+            return []
+        out: List[Dict[str, Any]] = []
+        for item in parsed:
+            if isinstance(item, dict) and str(item.get("input_data", "")).strip():
+                out.append({
+                    "input_data": str(item["input_data"]).replace("\r\n", "\n").strip(),
+                    "sample_hint_output": "",
+                    "is_sample": False,
+                    "note": str(item.get("note", "")),
+                    "category": str(item.get("category", "random")),
+                    "subtask": item.get("subtask"),
+                })
+        return out
+    except Exception:
+        return []
 
 
 def verify_and_build_generated_tests(
     bundle: Dict[str, Any],
     *,
-    count: int = 40,
+    count: int = DEFAULT_TEST_COUNT,
     time_limit_ms: int = 2000,
     memory_limit_mb: int = 256,
     db: Optional[Session] = None,
+    enforce_exact_count: bool = False,
 ) -> Dict[str, Any]:
-    """Execute the deterministic sandbox verification pipeline on a generated test bundle.
+    """Execute the deterministic sandbox verification pipeline on a candidate test bundle.
 
     Steps:
     1. Input validation (constraints_json + sandboxed validator_py): reject invalid/duplicate inputs.
     2. Reference execution (sandboxed solution_py): compute authoritative expected outputs.
-    3. Independent verification (sandboxed brute_py + sample cross-check): verify reference
-       agrees with brute-force on small/boundary inputs and with stated samples.
-    4. Publication classification:
+    3. Independent verification (sandboxed brute_py + sample cross-check).
+    4. Strict classification:
        - Only mark tests VERIFIED when input validation passed, reference executed cleanly,
-         and independent verification (brute-force or sample check) succeeded without disagreement.
-       - Never fabricate expected outputs or silently publish unverified tests as verified.
+         and independent verification succeeded without disagreement.
+       - When `enforce_exact_count=True`, overall status is ONLY `VERIFIED` if
+         `len(verified_tests) == count`!
     """
-    raw_inputs: List[Dict[str, Any]] = list(bundle.get("inputs") or [])[: max(1, min(count, 50))]
+    raw_inputs: List[Dict[str, Any]] = list(bundle.get("inputs") or [])[: max(1, min(count * 2, MAX_TEST_COUNT * 2))]
     constraints_json = bundle.get("constraints_json")
     validator_py = (bundle.get("validator_py") or "").strip()
     solution_py = (bundle.get("solution_py") or "").strip()
     brute_py = (bundle.get("brute_py") or "").strip()
+    generator_py = (bundle.get("generator_py") or "").strip()
 
     notes: List[str] = []
     rejected_count = 0
+    duplicate_count = int(bundle.get("duplicates_in_bundle", 0))
     valid_inputs: List[Dict[str, Any]] = []
+    seen_local = set()
 
     if not raw_inputs:
         return {
@@ -178,18 +495,31 @@ def verify_and_build_generated_tests(
             "verification_status": "UNVERIFIED",
             "requires_admin_review": True,
             "rejected_count": 0,
+            "duplicate_count": duplicate_count,
             "brute_verified": False,
+            "fatal_reference_error": False,
+            "judge_offline": False,
             "reference_solution_code": solution_py or None,
             "brute_solution_code": brute_py or None,
             "validator_code": validator_py or None,
+            "generator_code": generator_py or None,
             "constraints_json": constraints_json,
             "verification_notes": ["No candidate test inputs were generated."],
         }
 
-    # Step 1: Validate candidate inputs
+    # Step 1: Deduplicate + Validate candidate inputs
     judge_offline = False
     for idx, item in enumerate(raw_inputs, 1):
-        inp = item["input_data"]
+        inp = str(item.get("input_data", "")).replace("\r\n", "\n").strip()
+        if not inp:
+            rejected_count += 1
+            continue
+        ih = _input_hash(inp)
+        if ih in seen_local:
+            duplicate_count += 1
+            continue
+        seen_local.add(ih)
+
         ok_c, _, msg_c = check_constraints_json(constraints_json, inp)
         if not ok_c:
             rejected_count += 1
@@ -205,7 +535,7 @@ def verify_and_build_generated_tests(
             except JudgeOfflineError:
                 judge_offline = True
                 notes.append("Judge worker offline during input validation; inputs could not be sandbox-verified.")
-        valid_inputs.append(item)
+        valid_inputs.append({**item, "input_data": inp})
 
     if not valid_inputs:
         return {
@@ -214,17 +544,23 @@ def verify_and_build_generated_tests(
             "verification_status": "INVALID",
             "requires_admin_review": True,
             "rejected_count": rejected_count,
+            "duplicate_count": duplicate_count,
             "brute_verified": False,
+            "fatal_reference_error": False,
+            "judge_offline": judge_offline,
             "reference_solution_code": solution_py or None,
             "brute_solution_code": brute_py or None,
             "validator_code": validator_py or None,
+            "generator_code": generator_py or None,
             "constraints_json": constraints_json,
             "verification_notes": notes or ["All generated inputs failed constraint validation."],
         }
 
     # Step 2: Execute reference solution in sandbox (NEVER trust AI-provided outputs)
     ref_results: Dict[int, Dict[str, Any]] = {}
+    fatal_ref_error = False
     if not solution_py:
+        fatal_ref_error = True
         notes.append("No reference solution provided; expected outputs cannot be verified.")
     elif not judge_offline:
         try:
@@ -242,6 +578,7 @@ def verify_and_build_generated_tests(
                 respect_contestant_priority=False,
             )
             if ref_res.get("verdict") == "CE":
+                fatal_ref_error = True
                 notes.append(f"Reference solution compile/syntax error: {(ref_res.get('compile_output') or '')[:200]}")
             else:
                 for i, r in enumerate(ref_res.get("test_results") or []):
@@ -299,6 +636,8 @@ def verify_and_build_generated_tests(
                 )
         if compared > 0 and agreed == compared:
             brute_verified = True
+        if disagreement_indices:
+            fatal_ref_error = True
 
     # Step 4: Check sample consistency against reference output
     sample_mismatch = False
@@ -308,14 +647,22 @@ def verify_and_build_generated_tests(
             if rr.get("verdict") not in ("TLE", "MLE", "RTE", "CE"):
                 if not compare_outputs_exact(item["sample_hint_output"], rr.get("output", "")):
                     sample_mismatch = True
+                    fatal_ref_error = True
                     notes.append(
                         f"Reference output differs from stated sample #{i + 1}: "
                         f"sample={normalize_text(item['sample_hint_output'])!r} vs ref={normalize_text(rr.get('output'))!r}"
                     )
 
-    # Step 5: Assemble final tests (never fabricate outputs when reference failed or judge offline)
+    # Step 5: Assemble tests (never fabricate outputs)
     final_tests: List[Dict[str, Any]] = []
-    verified_all = bool(ref_results) and not judge_offline and not disagreement_indices and not sample_mismatch and (brute_verified or not brute_py)
+    verified_all = (
+        bool(ref_results)
+        and not judge_offline
+        and not disagreement_indices
+        and not sample_mismatch
+        and not fatal_ref_error
+        and (brute_verified or not brute_py)
+    )
 
     for i, item in enumerate(valid_inputs):
         rr = ref_results.get(i)
@@ -339,17 +686,20 @@ def verify_and_build_generated_tests(
                 "expected_output": computed_out,
                 "is_sample": bool(item.get("is_sample", False)),
                 "note": item.get("note", ""),
+                "category": item.get("category", "random"),
+                "subtask": item.get("subtask"),
                 "integrity_status": t_status,
                 "validation_detail": t_detail,
             })
         else:
-            # Judge offline or reference execution failed: never fabricate AI expected output
             if judge_offline:
                 final_tests.append({
                     "input_data": item["input_data"],
                     "expected_output": item.get("sample_hint_output", "") if item.get("is_sample") else "",
                     "is_sample": bool(item.get("is_sample", False)),
                     "note": item.get("note", ""),
+                    "category": item.get("category", "random"),
+                    "subtask": item.get("subtask"),
                     "integrity_status": "UNVERIFIED",
                     "validation_detail": "Judge offline — expected output pending sandboxed verification",
                 })
@@ -360,74 +710,110 @@ def verify_and_build_generated_tests(
     if final_tests and not any(t["is_sample"] for t in final_tests):
         final_tests[0]["is_sample"] = True
 
-    all_verified = bool(final_tests) and all(t["integrity_status"] == "VERIFIED" for t in final_tests)
-    overall_status = "VERIFIED" if all_verified else ("INVALID" if not final_tests else "UNVERIFIED")
+    verified_only_cnt = sum(1 for t in final_tests if t["integrity_status"] == "VERIFIED")
+    all_verified = bool(final_tests) and verified_only_cnt == len(final_tests)
+    if enforce_exact_count and verified_only_cnt != count:
+        all_verified = False
+    overall_status = "VERIFIED" if all_verified else ("INVALID" if (not final_tests or fatal_ref_error) else "UNVERIFIED")
+
     return {
         "count": len(final_tests),
+        "verified_count": verified_only_cnt,
         "tests": final_tests,
         "verification_status": overall_status,
         "requires_admin_review": not all_verified,
         "rejected_count": rejected_count,
+        "duplicate_count": duplicate_count,
         "brute_verified": brute_verified,
+        "fatal_reference_error": fatal_ref_error,
+        "judge_offline": judge_offline,
         "reference_solution_code": solution_py or None,
         "brute_solution_code": brute_py or None,
         "validator_code": validator_py or None,
+        "generator_code": generator_py or None,
         "constraints_json": constraints_json,
         "verification_notes": notes,
     }
 
 
-def generate_verified_tests_with_ai(
-    statement_md: str,
-    count: int = 40,
-    custom_prompt: Optional[str] = None,
-    api_key: Optional[str] = None,
-    db: Optional[Session] = None,
-) -> Dict[str, Any]:
-    """Generate test inputs + validator + reference + brute-force via configured AI provider,
-    then deterministically validate and compute expected outputs inside the sandboxed judge.
+def select_exact_coverage_tests(
+    verified_tests: List[Dict[str, Any]],
+    target_count: int,
+    subtasks: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """When more than `target_count` verified tests are available, select EXACTLY `target_count`
+    while strictly preserving all samples and balancing across subtasks and test categories.
     """
-    key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROQ_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY or _DEFAULT_GROQ_API_KEY
-    if not key:
-        raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
+    if len(verified_tests) <= target_count:
+        selected = list(verified_tests)
+    else:
+        selected: List[Dict[str, Any]] = []
+        used = set()
 
-    if not statement_md or not statement_md.strip():
-        raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
+        # 1. Always preserve samples first
+        for idx, t in enumerate(verified_tests):
+            if t.get("is_sample") and len(selected) < target_count:
+                selected.append(t)
+                used.add(idx)
 
-    statement_md = strip_student_pii(statement_md)
-    validate_no_remaining_pii(statement_md)
+        # 2. Round-robin across categories so boundary/special/max_constraint/anti_greedy/random are all represented
+        by_cat: Dict[str, List[int]] = {c: [] for c in TEST_CATEGORIES}
+        other_indices: List[int] = []
+        for idx, t in enumerate(verified_tests):
+            if idx in used:
+                continue
+            cat = str(t.get("category") or "").lower()
+            if cat in by_cat:
+                by_cat[cat].append(idx)
+            else:
+                other_indices.append(idx)
 
-    count = max(1, min(count, 50))
-    if custom_prompt and custom_prompt.strip():
-        m = re.search(r"(?:gen|tạo|sinh|lấy|làm|cho|yêu cầu)\s*(\d+)\s*test", custom_prompt, re.IGNORECASE)
-        if not m:
-            m = re.search(r"(\d+)\s*(?:bộ\s*)?test(?:case)?", custom_prompt, re.IGNORECASE)
-        if m:
-            try:
-                extracted_count = int(m.group(1))
-                if 1 <= extracted_count <= 50:
-                    count = extracted_count
-            except Exception:
-                pass
+        cat_order = ["boundary", "special", "max_constraint", "anti_greedy", "basic", "random"]
+        while len(selected) < target_count:
+            progressed = False
+            for cat in cat_order:
+                bucket = by_cat[cat]
+                if bucket and len(selected) < target_count:
+                    idx = bucket.pop(0)
+                    selected.append(verified_tests[idx])
+                    used.add(idx)
+                    progressed = True
+            if not progressed:
+                break
 
-    extra_instruction = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
+        # 3. Fill any remaining slots in original order
+        for idx in other_indices:
+            if len(selected) >= target_count:
+                break
+            if idx not in used:
+                selected.append(verified_tests[idx])
+                used.add(idx)
 
-    prompt = f"""You are a competitive programming test engineering expert.
+    # Ensure clean subtask assignments across the exact selected count
+    if subtasks and selected:
+        assigns = compute_subtask_assignments(len(selected), subtasks)
+        for idx, t in enumerate(selected):
+            if t.get("subtask") is None:
+                t["subtask"] = assigns[idx] if idx < len(assigns) else int(subtasks[-1].get("id", len(subtasks)))
+    return selected[:target_count]
+
+
+def _build_initial_spec_prompt(statement_md: str, batch_size: int, custom_prompt: Optional[str]) -> str:
+    extra = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
+    return f"""You are a competitive programming test engineering expert.
 Read the problem statement carefully and return ONLY ONE valid JSON object with:
 1. "constraints": JSON object of numeric constraints (optional keys: "array_first_token_is_count", "first_int_min", "first_int_max", "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64").
-2. "validator_py": A strict Python 3 script defining `validate(input_data: str) -> tuple[bool, str]` that checks exact input format, token counts, and numeric bounds from the statement.
-3. "solution_py": An optimal, exact Python 3 reference solution reading from `sys.stdin` and writing to `sys.stdout` (using arbitrary-precision Python ints so no integer overflow occurs).
-4. "brute_py": An independent, simple brute-force Python 3 solution reading from `sys.stdin` and writing to `sys.stdout` for differential verification on small inputs.
-5. "tests": An array of {count} DISTINCT test input objects covering:
-   - Exact sample test(s) from the statement (`is_sample: true`, include `"sample_expected_output"` ONLY for samples from the statement).
-   - Deterministic boundary and edge cases (minimum N=1, all equal elements, strictly increasing/decreasing, zero/negative if allowed, maximum value boundaries for 64-bit integers, no-solution/empty cases).
-   - Diverse small and medium inputs (all strictly distinct, valid against every constraint in the statement; keep array lengths compact <= 25 so JSON is never truncated).
-   - DO NOT invent or guess expected_output for non-sample tests — the sandboxed judge will execute solution_py and cross-check against brute_py!
+2. "validator_py": Strict Python 3 code defining `validate(input_data: str) -> tuple[bool, str]` checking exact format, counts, and bounds.
+3. "solution_py": Optimal, exact Python 3 reference solution reading from `sys.stdin` and writing to `sys.stdout`.
+4. "brute_py": Independent simple brute-force Python 3 solution reading `sys.stdin` and writing `sys.stdout` for small inputs.
+5. "generator_py": Optional Python 3 code defining `generate_case(category: str, seed: int) -> str` using `random.Random(seed)` that generates valid, compact, distinct test inputs for categories: "basic", "boundary", "special", "random", "max_constraint", "anti_greedy".
+6. "tests": An array of EXACTLY {batch_size} DISTINCT test input objects starting with the statement sample(s) (`is_sample: true`, with `"sample_expected_output"` ONLY for samples from the statement) plus boundary & special edge cases.
 
 CRITICAL RULES:
-- Never duplicate test inputs.
-- Never violate any constraint in the problem statement.
-- Return ONLY raw valid JSON without markdown explanation.{extra_instruction}
+- Return ONLY raw valid JSON without markdown explanation.
+- Keep individual test arrays compact so JSON is never truncated.
+- Never duplicate test inputs or violate constraints.
+- DO NOT invent expected_output for non-sample tests — the sandbox executes solution_py.{extra}
 
 PROBLEM STATEMENT:
 ---
@@ -440,134 +826,799 @@ JSON SCHEMA:
   "validator_py": "def validate(input_data):\\n    toks = input_data.split()\\n    assert len(toks) >= 1\\n    return True, 'ok'",
   "solution_py": "import sys\\n...",
   "brute_py": "import sys\\n...",
+  "generator_py": "import random\\ndef generate_case(category, seed):\\n    rng = random.Random(seed)\\n    return '1\\\\n1'",
   "tests": [
-    {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "note": "Sample 1"}},
-    {{"input_data": "...", "is_sample": false, "note": "Boundary min case"}}
+    {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "category": "basic", "note": "Sample 1"}},
+    {{"input_data": "...", "is_sample": false, "category": "boundary", "note": "Minimum N=1"}}
   ]
 }}
 """
 
-    def _collect_groq_keys():
-        all_raw = f"{key or ''},{os.getenv('GROQ_API_KEY', '')},{os.getenv('DEEPSEEK_API_KEY', '')},{_DEFAULT_GROQ_API_KEY}"
-        found = []
-        for token in all_raw.split(","):
-            s = token.strip()
-            if s and s.startswith("gsk_") and s not in found:
-                found.append(s)
-        return found
 
-    def _collect_deepseek_keys():
-        all_raw = f"{key or ''},{os.getenv('DEEPSEEK_API_KEY', '')},{os.getenv('GROQ_API_KEY', '')},{_DEFAULT_DEEPSEEK_API_KEY}"
-        found = []
-        for token in all_raw.split(","):
-            s = token.strip()
-            if s and s.startswith("sk-") and s not in found:
-                found.append(s)
-        return found
+def _build_completion_batch_prompt(
+    statement_md: str,
+    batch_size: int,
+    missing_categories: List[str],
+    existing_notes: List[str],
+    custom_prompt: Optional[str],
+) -> str:
+    extra = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
+    cat_hint = ", ".join(missing_categories) if missing_categories else "boundary, special, random, max_constraint, anti_greedy"
+    existing_summary = "; ".join(existing_notes[-15:]) if existing_notes else "none"
+    return f"""You are a competitive programming test engineer completing a test suite.
+Generate EXACTLY {batch_size} NEW, STRICTLY DISTINCT, valid test input objects for the problem below.
+Focus on underrepresented categories: {cat_hint}.
+Avoid duplicating previously accepted cases ({existing_summary}).
+Return ONLY raw valid JSON:
+{{"tests": [{{"input_data": "...", "is_sample": false, "category": "boundary|special|random|max_constraint|anti_greedy|basic", "note": "short description"}}]}}
 
-    def _call_deepseek() -> Optional[Dict[str, Any]]:
-        ds_keys = _get_rotated_keys(_collect_deepseek_keys())
-        if not ds_keys:
-            return None
-        ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
-        ds_url = ds_base.rstrip("/") + "/messages"
-        ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        for cur_ds_key in ds_keys:
-            try:
-                ds_payload = {
-                    "model": ds_model,
-                    "max_tokens": 16384,
-                    "thinking": {"type": "disabled"},
-                    "system": "Return ONLY a valid JSON object matching the requested schema.",
-                    "messages": [{"role": "user", "content": prompt}],
-                }
-                ds_req = urllib.request.Request(
-                    ds_url,
-                    data=json.dumps(ds_payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-api-key": cur_ds_key,
-                        "anthropic-version": "2023-06-01",
-                        "User-Agent": "curl/8.7.1",
-                    },
-                )
-                with urllib.request.urlopen(ds_req, timeout=120) as resp:
-                    ds_data = json.loads(resp.read().decode("utf-8"))
-                    text_response = ""
-                    for item in ds_data.get("content", []):
-                        if item.get("type") == "text":
-                            text_response = item.get("text", "")
-                            break
-                    if text_response.strip():
-                        bundle = _parse_bundle_from_text(text_response)
-                        if bundle.get("inputs"):
-                            return bundle
-            except Exception:
-                continue
-        return None
+RULES:
+- Every input must strictly satisfy ALL constraints in the problem statement.
+- Every input must be distinct from all others.
+- Do NOT include expected_output; the sandbox computes and verifies outputs automatically.{extra}
 
-    def _call_groq() -> Optional[Dict[str, Any]]:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
-        candidates = []
-        for m in [configured_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]:
-            if m and m not in candidates:
-                candidates.append(m)
-        groq_keys = _get_rotated_keys(_collect_groq_keys())
-        if not groq_keys:
-            return None
-        for current_key in groq_keys:
-            for model_name in candidates:
-                payload: Dict[str, Any] = {
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
-                    "max_tokens": 16384,
-                }
-                if "gpt-oss" in model_name:
-                    payload["reasoning_effort"] = "low"
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {current_key}",
-                        "User-Agent": "Mozilla/5.0",
-                    },
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=90) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        choice = data["choices"][0]
-                        text_response = choice.get("message", {}).get("content") or choice.get("message", {}).get("reasoning") or ""
-                        bundle = _parse_bundle_from_text(text_response)
-                        if bundle.get("inputs"):
-                            return bundle
-                except Exception:
+PROBLEM STATEMENT:
+---
+{statement_md.strip()}
+---
+"""
+
+
+# ---------------------------------------------------------------------------
+# Persistent Job Creation, Adaptive Execution, Resume, Recovery & Publishing
+# ---------------------------------------------------------------------------
+def _safe_json(raw: Optional[str], default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def serialize_testgen_job(job: TestGenerationJob, *, include_tests: bool = True) -> Dict[str, Any]:
+    staged = _safe_json(job.staged_tests_json, [])
+    notes = _safe_json(job.notes_json, [])
+    subtasks = _safe_json(job.subtasks_json, [])
+    is_success = job.status == "completed" and len(staged) == job.requested_count and all(
+        t.get("integrity_status") == "VERIFIED" for t in staged
+    )
+    out: Dict[str, Any] = {
+        "job_id": job.id,
+        "problem_id": job.problem_id,
+        "status": job.status,
+        "current_phase": job.current_phase,
+        "status_message": job.status_message,
+        "requested_count": job.requested_count,
+        "explicit_override": bool(job.explicit_override),
+        "generated_candidates_count": job.generated_candidates_count,
+        "verified_count": job.verified_count,
+        "rejected_count": job.rejected_count,
+        "duplicate_count": job.duplicate_count,
+        "remaining_count": max(0, job.requested_count - job.verified_count),
+        "batch_rounds_used": job.batch_rounds_used,
+        "max_batch_rounds": job.max_batch_rounds,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "brute_verified": bool(job.brute_verified),
+        "verification_status": "VERIFIED" if is_success else ("INVALID" if job.status == "failed" else "UNVERIFIED"),
+        "requires_admin_review": not is_success,
+        "can_resume": job.status in ("incomplete", "failed", "retry_wait"),
+        "error_message": job.error_message,
+        "subtasks": subtasks,
+        "verification_notes": notes,
+        "reference_solution_code": job.reference_solution_code,
+        "brute_solution_code": job.brute_solution_code,
+        "validator_code": job.validator_code,
+        "generator_code": job.generator_code,
+        "constraints_json": job.constraints_json,
+        "published_at": job.published_at.isoformat() if job.published_at else None,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+    }
+    if include_tests:
+        out["count"] = len(staged)
+        out["tests"] = staged
+    return out
+
+
+def create_or_get_testgen_job(
+    db: Session,
+    *,
+    statement_md: str,
+    count: Optional[int] = None,
+    custom_prompt: Optional[str] = None,
+    problem_id: Optional[int] = None,
+    preserve_existing_tests: bool = False,
+    requested_by: Optional[int] = None,
+    max_batch_rounds: Optional[int] = None,
+) -> TestGenerationJob:
+    """Create a persistent TestGenerationJob (or return existing active deduplicated job)."""
+    if not statement_md or not statement_md.strip():
+        raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
+
+    cleaned_md = strip_student_pii(statement_md)
+    validate_no_remaining_pii(cleaned_md)
+
+    req_count, explicit_override = resolve_requested_test_count(count, custom_prompt)
+    stmt_hash = hashlib.sha256(cleaned_md.encode("utf-8")).hexdigest()[:16]
+    dedupe_key = f"p{problem_id}:{req_count}" if problem_id else f"draft:{stmt_hash}:{req_count}"
+
+    existing = db.scalar(
+        select(TestGenerationJob).where(
+            TestGenerationJob.dedupe_key == dedupe_key,
+            TestGenerationJob.status.in_(["pending", "running", "retry_wait"]),
+        )
+    )
+    if existing:
+        return existing
+
+    # Seed staged tests with existing verified non-quarantined tests when completing an existing problem
+    initial_staged: List[Dict[str, Any]] = []
+    initial_hashes: List[str] = []
+    init_ref = None
+    init_brute = None
+    init_val = None
+    init_constraints = None
+    if problem_id and preserve_existing_tests:
+        p = db.get(Problem, problem_id)
+        if p:
+            init_ref = getattr(p, "reference_solution_code", None)
+            init_brute = getattr(p, "brute_solution_code", None)
+            init_val = getattr(p, "validator_code", None)
+            init_constraints = getattr(p, "constraints_json", None)
+            tcs = list(
+                db.scalars(
+                    select(TestCase)
+                    .where(TestCase.problem_id == p.id)
+                    .order_by(TestCase.order_index.asc(), TestCase.id.asc())
+                ).all()
+            )
+            for tc in tcs:
+                if getattr(tc, "is_quarantined", False):
                     continue
-        return None
+                if getattr(tc, "integrity_status", "") == "INVALID":
+                    continue
+                if not (tc.input_data or "").strip() or not (tc.expected_output or "").strip():
+                    continue
+                ih = _input_hash(tc.input_data)
+                if ih in initial_hashes:
+                    continue
+                initial_hashes.append(ih)
+                initial_staged.append({
+                    "input_data": tc.input_data,
+                    "expected_output": tc.expected_output,
+                    "is_sample": bool(tc.is_sample),
+                    "note": "Existing verified test",
+                    "category": "basic" if tc.is_sample else "random",
+                    "subtask": tc.subtask,
+                    "integrity_status": "VERIFIED",
+                    "validation_detail": "Preserved existing valid test",
+                })
 
-    user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
-    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order(db)
+    subtasks = parse_subtasks_from_statement(cleaned_md)
+    now = datetime.utcnow()
+    job = TestGenerationJob(
+        problem_id=problem_id,
+        dedupe_key=dedupe_key,
+        status="pending",
+        current_phase="queued",
+        status_message=f"Queued generation of {req_count} verified tests",
+        requested_count=req_count,
+        explicit_override=explicit_override,
+        preserve_existing_tests=preserve_existing_tests,
+        verified_count=len(initial_staged),
+        remaining_count=max(0, req_count - len(initial_staged)),
+        max_batch_rounds=max_batch_rounds or TESTGEN_MAX_BATCH_ROUNDS,
+        max_attempts=TESTGEN_MAX_ATTEMPTS,
+        statement_md=cleaned_md,
+        custom_prompt=custom_prompt,
+        constraints_json=init_constraints,
+        validator_code=init_val,
+        reference_solution_code=init_ref,
+        brute_solution_code=init_brute,
+        subtasks_json=json.dumps(subtasks, ensure_ascii=False),
+        staged_tests_json=json.dumps(initial_staged, ensure_ascii=False),
+        seen_hashes_json=json.dumps(initial_hashes),
+        notes_json=json.dumps([]),
+        requested_by=requested_by,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return job
 
-    bundle = None
-    for prov in order:
-        bundle = _call_deepseek() if prov == "deepseek" else _call_groq()
-        if bundle:
-            break
 
-    if not bundle:
-        raise RuntimeError(
-            "Không thể sinh test case từ cả Groq AI lẫn DeepSeek AI. Vui lòng kiểm tra lại API Key hoặc thử lại sau ít giây."
+def recover_interrupted_testgen_jobs(db: Session) -> int:
+    """Recover `running` TestGenerationJobs interrupted by a backend restart,
+    preserving all previously verified staged tests.
+    """
+    stuck = list(db.scalars(select(TestGenerationJob).where(TestGenerationJob.status == "running")).all())
+    for j in stuck:
+        j.status = "pending"
+        j.next_retry_at = None
+        j.current_phase = "resuming_after_restart"
+        j.status_message = f"Resuming after restart ({j.verified_count}/{j.requested_count} verified)"
+        j.updated_at = datetime.utcnow()
+    if stuck:
+        db.commit()
+    return len(stuck)
+
+
+def resume_testgen_job(db: Session, job_id: int, *, extra_rounds: int = 8) -> TestGenerationJob:
+    """Re-enable an INCOMPLETE / FAILED / retry_wait generation job preserving all verified tests."""
+    job = db.get(TestGenerationJob, job_id)
+    if not job:
+        raise ValueError(f"TestGenerationJob #{job_id} not found")
+    if job.status == "completed":
+        return job
+    job.status = "pending"
+    job.next_retry_at = None
+    job.error_message = None
+    job.max_batch_rounds = max(job.max_batch_rounds, job.batch_rounds_used + extra_rounds)
+    job.max_attempts = max(job.max_attempts, job.attempts + 3)
+    job.current_phase = "resumed"
+    job.status_message = f"Resuming generation ({job.verified_count}/{job.requested_count} verified)"
+    job.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def process_testgen_job(
+    db: Session,
+    job_id: int,
+    *,
+    api_key: Optional[str] = None,
+    ai_caller: Optional[Callable[[str], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Execute adaptive batch + programmatic test generation until `verified_count == requested_count`
+    or bounded batch/retry limits are reached.
+
+    Persists every verified test batch to SQLite immediately so restarts never lose progress.
+    """
+    job = db.get(TestGenerationJob, job_id)
+    if not job:
+        return {"status": "missing"}
+    if job.status == "completed":
+        return serialize_testgen_job(job)
+
+    now = datetime.utcnow()
+    job.status = "running"
+    job.started_at = job.started_at or now
+    job.attempts = (job.attempts or 0) + 1
+    job.updated_at = now
+    db.commit()
+
+    staged: List[Dict[str, Any]] = _safe_json(job.staged_tests_json, [])
+    seen_hashes: set[str] = set(_safe_json(job.seen_hashes_json, []))
+    notes: List[str] = _safe_json(job.notes_json, [])
+    subtasks: List[Dict[str, Any]] = _safe_json(job.subtasks_json, []) or parse_subtasks_from_statement(job.statement_md)
+
+    def _persist_progress(phase: str, msg: str, status_override: Optional[str] = None) -> None:
+        job.current_phase = phase
+        job.status_message = msg
+        job.verified_count = len(staged)
+        job.remaining_count = max(0, job.requested_count - len(staged))
+        job.staged_tests_json = json.dumps(staged, ensure_ascii=False)
+        job.seen_hashes_json = json.dumps(sorted(seen_hashes))
+        job.notes_json = json.dumps(notes[-80:], ensure_ascii=False)
+        job.subtasks_json = json.dumps(subtasks, ensure_ascii=False)
+        if status_override:
+            job.status = status_override
+        job.updated_at = datetime.utcnow()
+        db.commit()
+
+    def _call_ai(prompt_text: str) -> Optional[str]:
+        if ai_caller is not None:
+            return ai_caller(prompt_text)
+        return _invoke_ai_text(prompt_text, api_key=api_key, db=db)
+
+    def _ingest_candidates(candidates: List[Dict[str, Any]], bundle_meta: Dict[str, Any]) -> Tuple[int, bool, bool]:
+        """Deduplicate, sandbox-verify, and append ONLY verified candidates to `staged`.
+        Returns `(added_count, fatal_ref_error, judge_offline)`.
+        """
+        nonlocal staged, seen_hashes, notes
+        job.generated_candidates_count += len(candidates)
+        job.duplicate_count += int(bundle_meta.get("duplicates_in_bundle", 0))
+
+        fresh: List[Dict[str, Any]] = []
+        for item in candidates:
+            inp = str(item.get("input_data", "")).replace("\r\n", "\n").strip()
+            if not inp:
+                job.rejected_count += 1
+                continue
+            ih = _input_hash(inp)
+            if ih in seen_hashes:
+                job.duplicate_count += 1
+                continue
+            seen_hashes.add(ih)
+            fresh.append({**item, "input_data": inp})
+
+        if not fresh:
+            return 0, False, False
+
+        sub_bundle = {
+            "constraints_json": job.constraints_json,
+            "validator_py": job.validator_code or "",
+            "solution_py": job.reference_solution_code or "",
+            "brute_py": job.brute_solution_code or "",
+            "generator_py": job.generator_code or "",
+            "inputs": fresh,
+        }
+        v_res = verify_and_build_generated_tests(
+            sub_bundle,
+            count=max(len(fresh), job.requested_count),
+            db=db,
+            enforce_exact_count=False,
+        )
+        job.rejected_count += int(v_res.get("rejected_count", 0))
+        job.duplicate_count += int(v_res.get("duplicate_count", 0))
+        if v_res.get("brute_verified"):
+            job.brute_verified = True
+        notes.extend(v_res.get("verification_notes") or [])
+
+        added = 0
+        for t in v_res.get("tests") or []:
+            if t.get("integrity_status") == "VERIFIED":
+                staged.append(t)
+                added += 1
+            else:
+                # Unverified/rejected tests NEVER count toward requested total
+                if not v_res.get("judge_offline"):
+                    job.rejected_count += 1
+        return added, bool(v_res.get("fatal_reference_error")), bool(v_res.get("judge_offline"))
+
+    try:
+        # Step 1: Initial spec extraction + first batch (5-10 tests) if reference solution not yet extracted
+        if not job.reference_solution_code:
+            init_batch = min(max(TESTGEN_BATCH_SIZE_MIN, min(job.requested_count, 8)), TESTGEN_BATCH_SIZE_MAX)
+            _persist_progress("extracting_spec", f"Extracting constraints, validator, reference solution & initial {init_batch} tests...")
+            raw_spec = _call_ai(_build_initial_spec_prompt(job.statement_md, init_batch, job.custom_prompt))
+            job.batch_rounds_used += 1
+            if not raw_spec:
+                raise RuntimeError("AI provider unavailable during initial specification extraction")
+
+            parsed = _parse_bundle_from_text(raw_spec)
+            if parsed.get("truncated_recovered"):
+                notes.append("Provider response was truncated; recovered complete valid test entries and continuing completion.")
+            if parsed.get("constraints_json"):
+                job.constraints_json = parsed["constraints_json"]
+            if parsed.get("validator_py"):
+                job.validator_code = parsed["validator_py"]
+            if parsed.get("solution_py"):
+                job.reference_solution_code = parsed["solution_py"]
+            if parsed.get("brute_py"):
+                job.brute_solution_code = parsed["brute_py"]
+            if parsed.get("generator_py"):
+                job.generator_code = parsed["generator_py"]
+            db.commit()
+
+            if not job.reference_solution_code:
+                job.error_message = "AI did not return a reference solution; cannot verify expected outputs."
+                _persist_progress("failed", job.error_message, status_override="failed")
+                job.finished_at = datetime.utcnow()
+                db.commit()
+                return serialize_testgen_job(job)
+
+            _, fatal_ref, judge_off = _ingest_candidates(parsed.get("inputs") or [], parsed)
+            if fatal_ref:
+                job.error_message = "; ".join(notes[-3:]) or "Reference solution failed sandbox verification."
+                _persist_progress("failed", job.error_message, status_override="failed")
+                job.finished_at = datetime.utcnow()
+                db.commit()
+                return serialize_testgen_job(job)
+            if judge_off:
+                raise JudgeOfflineError("Judge worker offline during test verification")
+
+            _persist_progress(
+                "generating_batch",
+                f"Verified {len(staged)}/{job.requested_count}. Generating {max(0, job.requested_count - len(staged))} additional valid test(s)...",
+            )
+
+        # Step 2: Programmatic generator inside sandbox (if available & still need tests)
+        if len(staged) < job.requested_count and job.generator_code:
+            needed = job.requested_count - len(staged)
+            _persist_progress("programmatic_gen", f"Verified {len(staged)}/{job.requested_count}. Running sandboxed programmatic generator for {needed} test(s)...")
+            prog_candidates = _run_programmatic_generator_in_sandbox(
+                job.generator_code,
+                needed=needed,
+                seed_offset=100 * job.attempts + len(staged) + 1,
+                subtasks=subtasks,
+                db=db,
+            )
+            if prog_candidates:
+                _, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
+                if fatal_ref:
+                    job.error_message = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
+                    _persist_progress("failed", job.error_message, status_override="failed")
+                    job.finished_at = datetime.utcnow()
+                    db.commit()
+                    return serialize_testgen_job(job)
+                if judge_off:
+                    raise JudgeOfflineError("Judge worker offline during programmatic verification")
+                _persist_progress(
+                    "generating_batch",
+                    f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
+                )
+
+        # Step 3: Adaptive LLM completion batches (5-10 tests per batch) until EXACT target reached
+        consecutive_empty_batches = 0
+        while len(staged) < job.requested_count and job.batch_rounds_used < job.max_batch_rounds:
+            needed = job.requested_count - len(staged)
+            # Adaptive batch size: 5-10 for bulk completion, small buffered batch when only 1-4 remain
+            if needed >= TESTGEN_BATCH_SIZE_MIN:
+                batch_size = min(TESTGEN_BATCH_SIZE_MAX, needed + 2)
+            else:
+                batch_size = max(needed + 2, min(TESTGEN_BATCH_SIZE_MIN, needed + 3))
+
+            # Identify underrepresented categories
+            cat_counts = {c: 0 for c in TEST_CATEGORIES}
+            for t in staged:
+                c = str(t.get("category") or "random").lower()
+                if c in cat_counts:
+                    cat_counts[c] += 1
+            missing_cats = [c for c, cnt in sorted(cat_counts.items(), key=lambda kv: kv[1])[:3]]
+            existing_notes = [str(t.get("note") or t.get("category") or "") for t in staged]
+
+            _persist_progress(
+                "generating_batch",
+                f"Verified {len(staged)}/{job.requested_count}. Generating {needed} additional valid test(s)...",
+            )
+
+            raw_batch = _call_ai(
+                _build_completion_batch_prompt(
+                    job.statement_md,
+                    batch_size,
+                    missing_cats,
+                    existing_notes,
+                    job.custom_prompt,
+                )
+            )
+            job.batch_rounds_used += 1
+
+            if not raw_batch:
+                raise RuntimeError("AI provider unavailable while completing remaining tests")
+
+            parsed_b = _parse_bundle_from_text(raw_batch)
+            if parsed_b.get("truncated_recovered"):
+                notes.append(f"Batch #{job.batch_rounds_used} response truncated; recovered valid items and continuing.")
+
+            added, fatal_ref, judge_off = _ingest_candidates(parsed_b.get("inputs") or [], parsed_b)
+            if fatal_ref:
+                job.error_message = "; ".join(notes[-3:]) or "Reference solution verification failed."
+                _persist_progress("failed", job.error_message, status_override="failed")
+                job.finished_at = datetime.utcnow()
+                db.commit()
+                return serialize_testgen_job(job)
+            if judge_off:
+                raise JudgeOfflineError("Judge worker offline during batch verification")
+
+            if added == 0:
+                consecutive_empty_batches += 1
+                notes.append(f"Batch #{job.batch_rounds_used} yielded 0 new verified tests (duplicates/invalid rejected).")
+            else:
+                consecutive_empty_batches = 0
+
+            _persist_progress(
+                "validating_batch",
+                f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
+            )
+
+            # Prevent spinning forever if provider keeps returning only duplicates/invalid tests
+            if consecutive_empty_batches >= 4:
+                break
+
+        # Step 4: Enforce exact count invariant!
+        if len(staged) >= job.requested_count:
+            staged = select_exact_coverage_tests(staged, job.requested_count, subtasks)
+            if staged and not any(t.get("is_sample") for t in staged):
+                staged[0]["is_sample"] = True
+            # Final invariant verification: EXACT count AND every test VERIFIED
+            assert len(staged) == job.requested_count
+            assert all(t.get("integrity_status") == "VERIFIED" for t in staged)
+            job.error_message = None
+            job.finished_at = datetime.utcnow()
+            _persist_progress(
+                "completed",
+                f"Completed: {len(staged)}/{job.requested_count} verified test cases ready.",
+                status_override="completed",
+            )
+            return serialize_testgen_job(job)
+
+        # Partial result: NEVER report SUCCESS — mark INCOMPLETE (if partial verified exist) or FAILED
+        final_status = "incomplete" if len(staged) > 0 else "failed"
+        job.error_message = (
+            f"Reached generation limit with {len(staged)}/{job.requested_count} verified tests "
+            f"({job.rejected_count} rejected, {job.duplicate_count} duplicates). Resume to generate the remaining "
+            f"{job.requested_count - len(staged)} test(s)."
+        )
+        job.finished_at = datetime.utcnow()
+        _persist_progress(final_status, job.error_message, status_override=final_status)
+        return serialize_testgen_job(job)
+
+    except (JudgeOfflineError, RuntimeError, urllib.error.URLError) as exc:
+        err_msg = str(exc)
+        job.error_message = err_msg
+        if job.attempts < (job.max_attempts or TESTGEN_MAX_ATTEMPTS):
+            backoff_sec = min(1800, 15 * (2 ** max(0, job.attempts - 1)))
+            job.next_retry_at = datetime.utcnow() + timedelta(seconds=backoff_sec)
+            _persist_progress(
+                "retry_wait",
+                f"Temporary error ({len(staged)}/{job.requested_count} verified preserved); retrying in {backoff_sec}s.",
+                status_override="retry_wait",
+            )
+        else:
+            final_st = "incomplete" if len(staged) > 0 else "failed"
+            job.finished_at = datetime.utcnow()
+            _persist_progress(final_st, err_msg, status_override=final_st)
+        return serialize_testgen_job(job)
+
+
+def publish_testgen_job(
+    db: Session,
+    job_id: int,
+    *,
+    problem_id: Optional[int] = None,
+    approve_contest_changes: bool = False,
+    rejudge_affected: bool = True,
+    admin_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Atomically publish a COMPLETED verified test generation job to its target problem.
+
+    - Refuses publishing any INCOMPLETE / FAILED / partial job (existing working tests stay untouched!).
+    - Stages changes for active/finalized official contests until `approve_contest_changes=True`.
+    - Saves rollback history before replacing tests.
+    """
+    job = db.get(TestGenerationJob, job_id)
+    if not job:
+        raise ValueError(f"TestGenerationJob #{job_id} not found")
+    target_pid = problem_id or job.problem_id
+    if not target_pid:
+        raise ValueError("Job is not attached to a saved problem_id")
+    if job.problem_id is None:
+        job.problem_id = target_pid
+
+    staged: List[Dict[str, Any]] = _safe_json(job.staged_tests_json, [])
+    if job.status not in ("completed", "staged_contest") or len(staged) != job.requested_count:
+        raise ValueError(
+            f"Cannot publish incomplete test generation job ({len(staged)}/{job.requested_count} verified; status={job.status}). "
+            "Existing test cases were left untouched."
+        )
+    if not all(t.get("integrity_status") == "VERIFIED" for t in staged):
+        raise ValueError("Cannot publish job containing unverified tests.")
+
+    p = db.get(Problem, job.problem_id)
+    if not p:
+        raise ValueError(f"Problem #{job.problem_id} not found")
+
+    if has_official_active_or_finalized_contest(db, p.id) and not approve_contest_changes:
+        job.status = "staged_contest"
+        job.status_message = "Completed verified test set staged pending official contest admin approval."
+        job.updated_at = datetime.utcnow()
+        db.commit()
+        raise PermissionError(
+            "Problem belongs to an active or finalized official contest. Explicit approval (approve_contest_changes=true) is required."
         )
 
-    return verify_and_build_generated_tests(bundle, count=count, db=db)
+    now = datetime.utcnow()
+    # Preserve rollback snapshot of previous test set
+    prev_tcs = list(
+        db.scalars(
+            select(TestCase).where(TestCase.problem_id == p.id).order_by(TestCase.order_index.asc(), TestCase.id.asc())
+        ).all()
+    )
+    prev_snapshot = [
+        {
+            "order_index": tc.order_index,
+            "input_data": tc.input_data,
+            "expected_output": tc.expected_output,
+            "is_sample": tc.is_sample,
+            "subtask": tc.subtask,
+        }
+        for tc in prev_tcs
+    ]
+    db.add(
+        ProblemRevision(
+            problem_id=p.id,
+            editor_id=admin_id,
+            title=p.title,
+            statement_md=p.statement_md,
+            subtask_config=p.subtask_config,
+            note=f"Pre-publish snapshot before TestGenerationJob #{job.id} ({len(prev_tcs)} -> {len(staged)} verified tests)",
+        )
+    )
+    db.add(
+        TestRepairRevision(
+            problem_id=p.id,
+            test_case_id=prev_tcs[0].id if prev_tcs else None,
+            action="bulk_testgen_publish",
+            original_expected_output=json.dumps(prev_snapshot, ensure_ascii=False),
+            new_expected_output=f"Published {len(staged)} verified tests from TestGenerationJob #{job.id}",
+            applied_by=admin_id,
+            applied_automatically=False,
+            created_at=now,
+        )
+    )
+
+    # Atomic replacement inside single transaction
+    p.test_cases = [
+        TestCase(
+            input_data=t["input_data"],
+            expected_output=t["expected_output"],
+            is_sample=bool(t.get("is_sample", False)),
+            order_index=idx,
+            subtask=t.get("subtask"),
+            integrity_status="VERIFIED",
+            is_quarantined=False,
+            content_hash=_input_hash(t["input_data"]),
+            last_validated_at=now,
+            validation_detail=t.get("validation_detail") or "Verified during TestGenerationJob",
+        )
+        for idx, t in enumerate(staged)
+    ]
+    if job.reference_solution_code and not p.reference_solution_code:
+        p.reference_solution_code = job.reference_solution_code
+    if job.brute_solution_code and not p.brute_solution_code:
+        p.brute_solution_code = job.brute_solution_code
+    if job.validator_code and not p.validator_code:
+        p.validator_code = job.validator_code
+    if job.constraints_json and not p.constraints_json:
+        p.constraints_json = job.constraints_json
+    if job.explicit_override:
+        p.target_test_count = job.requested_count
+    p.integrity_status = "VERIFIED"
+    p.last_validated_at = now
+    db.flush()
+    p.integrity_hash = compute_problem_integrity_hash(p, list(p.test_cases))
+    job.published_at = now
+    job.status = "completed"
+    job.updated_at = now
+    db.commit()
+
+    rejudge_res = None
+    if rejudge_affected and prev_tcs:
+        try:
+            rejudge_res = queue_targeted_rejudge_for_problem(
+                db,
+                p.id,
+                reason=f"testgen_publish_job_{job.id}",
+                rejudged_by=admin_id,
+            )
+        except Exception:
+            rejudge_res = None
+
+    return {
+        "published": True,
+        "problem_id": p.id,
+        "job_id": job.id,
+        "published_count": len(staged),
+        "previous_count": len(prev_tcs),
+        "rejudge": rejudge_res,
+    }
+
+
+def audit_incomplete_problems(db: Session) -> Dict[str, Any]:
+    """Audit all problems for incomplete test sets (< target_test_count, default 40)."""
+    problems = list(db.scalars(select(Problem).order_by(Problem.id.asc())).all())
+    incomplete: List[Dict[str, Any]] = []
+    exact_ok = 0
+    custom_override_count = 0
+
+    for p in problems:
+        target = int(p.target_test_count) if getattr(p, "target_test_count", None) else DEFAULT_TEST_COUNT
+        if getattr(p, "target_test_count", None):
+            custom_override_count += 1
+        tcs = list(db.scalars(select(TestCase).where(TestCase.problem_id == p.id)).all())
+        valid_active = [
+            tc for tc in tcs
+            if not getattr(tc, "is_quarantined", False)
+            and getattr(tc, "integrity_status", "") != "INVALID"
+            and (tc.input_data or "").strip()
+            and (tc.expected_output or "").strip()
+        ]
+        if len(valid_active) < target:
+            incomplete.append({
+                "problem_id": p.id,
+                "code": p.code,
+                "title": p.title,
+                "target_test_count": target,
+                "total_tests": len(tcs),
+                "valid_active_tests": len(valid_active),
+                "missing_count": target - len(valid_active),
+                "in_official_contest": has_official_active_or_finalized_contest(db, p.id),
+            })
+        else:
+            exact_ok += 1
+
+    return {
+        "default_test_count": DEFAULT_TEST_COUNT,
+        "total_problems": len(problems),
+        "meeting_target": exact_ok,
+        "custom_target_problems": custom_override_count,
+        "incomplete_count": len(incomplete),
+        "incomplete_problems": incomplete,
+    }
+
+
+def queue_incomplete_problems_for_completion(
+    db: Session,
+    *,
+    requested_by: Optional[int] = None,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Queue eligible incomplete problems for completion up to their target count (default 40),
+    preserving existing verified tests. Official contests remain staged for admin approval.
+    """
+    audit = audit_incomplete_problems(db)
+    queued_jobs: List[int] = []
+    for item in audit["incomplete_problems"][:limit]:
+        p = db.get(Problem, item["problem_id"])
+        if not p or not (p.statement_md or "").strip():
+            continue
+        job = create_or_get_testgen_job(
+            db,
+            statement_md=p.statement_md,
+            count=item["target_test_count"],
+            problem_id=p.id,
+            preserve_existing_tests=True,
+            requested_by=requested_by,
+        )
+        queued_jobs.append(job.id)
+    return {
+        "queued_count": len(queued_jobs),
+        "job_ids": queued_jobs,
+        "incomplete_total": audit["incomplete_count"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Synchronous Entrypoint (Backwards-Compatible + Enforces Exact Count!)
+# ---------------------------------------------------------------------------
+def generate_verified_tests_with_ai(
+    statement_md: str,
+    count: Optional[int] = None,
+    custom_prompt: Optional[str] = None,
+    api_key: Optional[str] = None,
+    db: Optional[Session] = None,
+    problem_id: Optional[int] = None,
+    preserve_existing_tests: bool = False,
+    requested_by: Optional[int] = None,
+    ai_caller: Optional[Callable[[str], Optional[str]]] = None,
+    max_batch_rounds: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Run the full persistent adaptive test-generation pipeline synchronously.
+
+    Enforces `DEFAULT_TEST_COUNT = 40` by default and NEVER reports `completed`/`VERIFIED`
+    unless EXACTLY `requested_count` verified tests are produced.
+    """
+    owns_session = False
+    if db is None:
+        from .database import SessionLocal
+        db = SessionLocal()
+        owns_session = True
+    try:
+        job = create_or_get_testgen_job(
+            db,
+            statement_md=statement_md,
+            count=count,
+            custom_prompt=custom_prompt,
+            problem_id=problem_id,
+            preserve_existing_tests=preserve_existing_tests,
+            requested_by=requested_by,
+            max_batch_rounds=max_batch_rounds,
+        )
+        return process_testgen_job(db, job.id, api_key=api_key, ai_caller=ai_caller)
+    finally:
+        if owns_session:
+            db.close()
 
 
 def generate_tests_with_groq(
     statement_md: str,
-    count: int = 40,
+    count: Optional[int] = None,
     custom_prompt: Optional[str] = None,
     api_key: Optional[str] = None,
     db: Optional[Session] = None,
@@ -580,4 +1631,4 @@ def generate_tests_with_groq(
         api_key=api_key,
         db=db,
     )
-    return res["tests"]
+    return res.get("tests") or []

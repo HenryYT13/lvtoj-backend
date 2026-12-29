@@ -107,6 +107,7 @@ class Problem(Base):
     statement_integrity_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | REPAIRED | NEEDS_REVIEW | INVALID | UNVERIFIED
     statement_integrity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     statement_last_validated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    target_test_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # None = system default (40)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -694,6 +695,51 @@ class BackupAuditLog(Base):
     status: Mapped[str] = mapped_column(String(24), default="ok")
     detail_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+# ==========================================
+# PERSISTENT ADAPTIVE TEST GENERATION JOBS
+# ==========================================
+class TestGenerationJob(Base):
+    __tablename__ = "test_generation_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[Optional[int]] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), nullable=True, index=True)
+    dedupe_key: Mapped[str] = mapped_column(String(96), default="", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | running | retry_wait | completed | incomplete | failed | staged_contest
+    current_phase: Mapped[str] = mapped_column(String(32), default="queued")
+    status_message: Mapped[str] = mapped_column(Text, default="")
+    requested_count: Mapped[int] = mapped_column(Integer, default=40)
+    explicit_override: Mapped[bool] = mapped_column(Boolean, default=False)
+    preserve_existing_tests: Mapped[bool] = mapped_column(Boolean, default=False)
+    generated_candidates_count: Mapped[int] = mapped_column(Integer, default=0)
+    verified_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0)
+    duplicate_count: Mapped[int] = mapped_column(Integer, default=0)
+    remaining_count: Mapped[int] = mapped_column(Integer, default=40)
+    batch_rounds_used: Mapped[int] = mapped_column(Integer, default=0)
+    max_batch_rounds: Mapped[int] = mapped_column(Integer, default=12)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None, index=True)
+    statement_md: Mapped[str] = mapped_column(Text, default="")
+    custom_prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    constraints_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    validator_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    reference_solution_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    brute_solution_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    generator_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    subtasks_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    staged_tests_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    seen_hashes_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    notes_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    brute_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    requested_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 

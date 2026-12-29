@@ -70,6 +70,14 @@ BACKUP_ASSET_DIRS = [p.strip() for p in os.getenv("BACKUP_ASSET_DIRS", "").split
 BACKUP_SECONDARY_DIR = os.getenv("BACKUP_SECONDARY_DIR", "").strip()
 BACKUP_INSTANCE_NAME = os.getenv("BACKUP_INSTANCE_NAME", "").strip()
 POCKETBASE_BACKUP_COLLECTION = os.getenv("POCKETBASE_BACKUP_COLLECTION", "lvt_database_backups").strip() or "lvt_database_backups"
+
+# Test Case Generation Single Source of Truth
+DEFAULT_TEST_COUNT = max(1, min(100, int(os.getenv("DEFAULT_TEST_COUNT", "40"))))
+MAX_TEST_COUNT = max(DEFAULT_TEST_COUNT, min(200, int(os.getenv("MAX_TEST_COUNT", "100"))))
+TESTGEN_BATCH_SIZE_MIN = max(1, int(os.getenv("TESTGEN_BATCH_SIZE_MIN", "5")))
+TESTGEN_BATCH_SIZE_MAX = max(TESTGEN_BATCH_SIZE_MIN, int(os.getenv("TESTGEN_BATCH_SIZE_MAX", "10")))
+TESTGEN_MAX_BATCH_ROUNDS = max(2, int(os.getenv("TESTGEN_MAX_BATCH_ROUNDS", "12")))
+TESTGEN_MAX_ATTEMPTS = max(1, int(os.getenv("TESTGEN_MAX_ATTEMPTS", "5")))
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_PING_USER_ID = os.getenv("DISCORD_PING_USER_ID", "").strip()

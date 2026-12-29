@@ -18,6 +18,7 @@ from ..models import (
     Submission,
     SubmissionRejudgeLog,
     TestCase,
+    TestGenerationJob,
     TestIntegrityFinding,
     TestRepairRevision,
     TestValidationJob,
@@ -28,12 +29,23 @@ from ..schemas import (
     ApplyStatementRepairsRequest,
     AutoStatementValidationUpdate,
     AutoValidationSettingUpdate,
+    CreateTestGenJobRequest,
     ProblemIntegrityConfigUpdate,
+    PublishTestGenJobRequest,
     RollbackRepairRequest,
     RollbackStatementRepairRequest,
     StatementCheckRequest,
     ValidateProblemRequest,
     ValidateStatementRequest,
+)
+from ..testgen_service import (
+    audit_incomplete_problems,
+    create_or_get_testgen_job,
+    process_testgen_job,
+    publish_testgen_job,
+    queue_incomplete_problems_for_completion,
+    resume_testgen_job,
+    serialize_testgen_job,
 )
 from ..statement_integrity_service import (
     RENDERER_CONFIG_VERSION,
@@ -974,3 +986,118 @@ def rollback_problem_statement_repair(
         return rollback_statement_repair(db, pid, revision_id=req.revision_id, admin_id=admin.id)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+# ===========================================================================
+# Persistent Adaptive Test Generation Jobs (Exact 40-Test Default Enforcement)
+# ===========================================================================
+
+@router.post("/testgen/jobs")
+def create_testgen_job_endpoint(
+    body: CreateTestGenJobRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Create (or deduplicate) a persistent adaptive test generation job.
+
+    When `synchronous=False` (default for live UI progress polling), the job is
+    queued for the background integrity worker and returns immediately with `job_id`.
+    """
+    try:
+        job = create_or_get_testgen_job(
+            db,
+            statement_md=body.statement_md,
+            count=body.count,
+            custom_prompt=body.custom_prompt,
+            problem_id=body.problem_id,
+            preserve_existing_tests=body.preserve_existing_tests,
+            requested_by=admin.id,
+        )
+        if body.synchronous:
+            return process_testgen_job(db, job.id, api_key=body.api_key or None)
+        return serialize_testgen_job(job, include_tests=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/testgen/jobs")
+def list_testgen_jobs_endpoint(
+    problem_id: Optional[int] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    q = select(TestGenerationJob).order_by(TestGenerationJob.created_at.desc(), TestGenerationJob.id.desc())
+    if problem_id is not None:
+        q = q.where(TestGenerationJob.problem_id == problem_id)
+    jobs = list(db.scalars(q.limit(limit)).all())
+    return {"jobs": [serialize_testgen_job(j, include_tests=False) for j in jobs]}
+
+
+@router.get("/testgen/jobs/{job_id}")
+def get_testgen_job_endpoint(
+    job_id: int,
+    include_tests: bool = Query(default=True),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    job = db.get(TestGenerationJob, job_id)
+    if not job:
+        raise HTTPException(404, f"TestGenerationJob #{job_id} not found")
+    return serialize_testgen_job(job, include_tests=include_tests)
+
+
+@router.post("/testgen/jobs/{job_id}/resume")
+def resume_testgen_job_endpoint(
+    job_id: int,
+    synchronous: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    try:
+        job = resume_testgen_job(db, job_id)
+        if synchronous:
+            return process_testgen_job(db, job.id)
+        return serialize_testgen_job(job, include_tests=True)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/testgen/jobs/{job_id}/publish")
+def publish_testgen_job_endpoint(
+    job_id: int,
+    body: Optional[PublishTestGenJobRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or PublishTestGenJobRequest()
+    try:
+        return publish_testgen_job(
+            db,
+            job_id,
+            problem_id=req.problem_id,
+            admin_id=admin.id,
+            approve_contest_changes=req.approve_contest_changes,
+            rejudge_affected=req.rejudge_affected,
+        )
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/testgen/audit-incomplete")
+def audit_incomplete_problems_endpoint(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    return audit_incomplete_problems(db)
+
+
+@router.post("/testgen/queue-incomplete")
+def queue_incomplete_problems_endpoint(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    return queue_incomplete_problems_for_completion(db, requested_by=admin.id, limit=limit)

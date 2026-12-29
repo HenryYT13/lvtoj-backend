@@ -15,7 +15,7 @@ from sqlalchemy import or_, select
 
 from .database import SessionLocal
 from .judge_pool import active_contestant_jobs, has_active_judge_configured
-from .models import BackupJob, StatementValidationJob, TestValidationJob
+from .models import BackupJob, StatementValidationJob, TestGenerationJob, TestValidationJob
 from .backup_service import (
     maybe_enqueue_scheduled_backups,
     process_single_backup_job,
@@ -32,6 +32,10 @@ from .test_integrity_service import (
     process_single_validation_job,
     queue_unverified_problems_incremental,
     recover_interrupted_jobs,
+)
+from .testgen_service import (
+    process_testgen_job,
+    recover_interrupted_testgen_jobs,
 )
 
 _worker_lock = threading.Lock()
@@ -65,6 +69,32 @@ def _pick_next_due_backup_job_id() -> Optional[int]:
                 )
             )
             .order_by(BackupJob.created_at.asc(), BackupJob.id.asc())
+            .limit(1)
+        )
+        return job.id if job else None
+    finally:
+        db.close()
+
+
+def _pick_next_due_testgen_job_id() -> Optional[int]:
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        job = db.scalar(
+            select(TestGenerationJob)
+            .where(
+                or_(
+                    TestGenerationJob.status == "pending",
+                    (
+                        (TestGenerationJob.status == "retry_wait")
+                        & (
+                            TestGenerationJob.next_retry_at.is_(None)
+                            | (TestGenerationJob.next_retry_at <= now)
+                        )
+                    ),
+                )
+            )
+            .order_by(TestGenerationJob.created_at.asc(), TestGenerationJob.id.asc())
             .limit(1)
         )
         return job.id if job else None
@@ -166,6 +196,16 @@ def run_worker_tick(
         finally:
             db.close()
 
+    # Persistent adaptive test generation jobs (prioritize interactive admin generation before periodic audits)
+    testgen_job_id = _pick_next_due_testgen_job_id()
+    if testgen_job_id is not None:
+        db = SessionLocal()
+        try:
+            process_testgen_job(db, testgen_job_id)
+            return True
+        finally:
+            db.close()
+
     test_job_id = _pick_next_due_test_job_id()
     if test_job_id is None:
         return False
@@ -187,8 +227,12 @@ def _worker_loop() -> None:
         rec_t = recover_interrupted_jobs(db)
         rec_s = recover_interrupted_statement_jobs(db)
         rec_b = recover_interrupted_backup_jobs(db)
-        if rec_t or rec_s or rec_b:
-            print(f"[integrity-worker] Recovered {rec_t} test, {rec_s} statement, {rec_b} backup job(s) after restart.")
+        rec_g = recover_interrupted_testgen_jobs(db)
+        if rec_t or rec_s or rec_b or rec_g:
+            print(
+                f"[integrity-worker] Recovered {rec_t} test, {rec_s} statement, "
+                f"{rec_b} backup, {rec_g} testgen job(s) after restart."
+            )
     except Exception as e:
         print(f"[integrity-worker] Startup recovery error: {e}")
     finally:

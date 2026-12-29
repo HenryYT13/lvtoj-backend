@@ -31,6 +31,7 @@ from ..statement_integrity_service import (
     normalize_statement_deterministic,
 )
 from ..test_integrity_service import maybe_enqueue_on_mutation
+from ..config import DEFAULT_TEST_COUNT, MAX_TEST_COUNT, TESTGEN_BATCH_SIZE_MAX, TESTGEN_BATCH_SIZE_MIN
 from ..testgen_service import generate_tests_with_groq, generate_verified_tests_with_ai
 from ..schemas import (
     BulkProblemCreateRequest,
@@ -746,13 +747,29 @@ def ai_partition_all_subtasks(
     }
 
 
+@router.get("/testgen/config")
+def get_testgen_config(_: User = Depends(require_admin)):
+    """Single source of truth for default test generation settings."""
+    return {
+        "default_test_count": DEFAULT_TEST_COUNT,
+        "min_test_count": 1,
+        "max_test_count": MAX_TEST_COUNT,
+        "batch_size_min": TESTGEN_BATCH_SIZE_MIN,
+        "batch_size_max": TESTGEN_BATCH_SIZE_MAX,
+    }
+
+
 @router.post("/generate-tests", response_model=GenerateTestsResponse)
 async def generate_tests_for_problem(
     req: GenerateTestsRequest,
     db: Session = Depends(get_db),
-    _: User = Depends(require_admin),
+    admin: User = Depends(require_admin),
 ):
-    """Generate and deterministically sandbox-verify test cases from a problem statement."""
+    """Generate and deterministically sandbox-verify test cases from a problem statement.
+
+    Enforces `DEFAULT_TEST_COUNT = 40` unless explicitly overridden and never reports
+    SUCCESS (`completed` / `VERIFIED`) when `verified_count < requested_count`.
+    """
     try:
         result = generate_verified_tests_with_ai(
             statement_md=req.statement_md,
@@ -760,25 +777,39 @@ async def generate_tests_for_problem(
             custom_prompt=req.custom_prompt,
             api_key=req.api_key or None,
             db=db,
+            problem_id=req.problem_id,
+            preserve_existing_tests=req.preserve_existing_tests,
+            requested_by=admin.id,
         )
         final_tests = result.get("tests") or []
-        subtasks = parse_subtasks_from_statement(req.statement_md)
+        subtasks = result.get("subtasks") or parse_subtasks_from_statement(req.statement_md)
         if subtasks and final_tests:
             assigns = compute_subtask_assignments(len(final_tests), subtasks)
             for idx, t in enumerate(final_tests):
                 if isinstance(t, dict) and t.get("subtask") is None:
                     t["subtask"] = assigns[idx] if idx < len(assigns) else 1
+        requested_count = int(result.get("requested_count") or DEFAULT_TEST_COUNT)
+        verified_count = int(result.get("verified_count", len(final_tests)))
         return {
             "count": len(final_tests),
             "tests": final_tests,
             "subtasks": subtasks,
+            "status": result.get("status", "incomplete"),
+            "job_id": result.get("job_id"),
+            "requested_count": requested_count,
+            "generated_candidates_count": int(result.get("generated_candidates_count", len(final_tests))),
+            "verified_count": verified_count,
+            "rejected_count": int(result.get("rejected_count", 0)),
+            "duplicate_count": int(result.get("duplicate_count", 0)),
+            "remaining_count": max(0, requested_count - verified_count),
+            "can_resume": bool(result.get("can_resume", False)),
             "verification_status": result.get("verification_status", "UNVERIFIED"),
             "requires_admin_review": bool(result.get("requires_admin_review", True)),
-            "rejected_count": int(result.get("rejected_count", 0)),
             "brute_verified": bool(result.get("brute_verified", False)),
             "reference_solution_code": result.get("reference_solution_code"),
             "brute_solution_code": result.get("brute_solution_code"),
             "validator_code": result.get("validator_code"),
+            "generator_code": result.get("generator_code"),
             "constraints_json": result.get("constraints_json"),
             "verification_notes": result.get("verification_notes") or [],
         }
