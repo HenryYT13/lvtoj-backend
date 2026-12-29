@@ -626,5 +626,75 @@ class StatementRepairRevision(Base):
     problem: Mapped[Problem] = relationship()
 
 
+# ==========================================
+# AUTOMATED DATABASE BACKUP & DISASTER RECOVERY
+# ==========================================
+class BackupRecord(Base):
+    __tablename__ = "backup_records"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    backup_uid: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    direction: Mapped[str] = mapped_column(String(24), index=True)  # sqlite_to_pb | pb_to_local
+    source_engine: Mapped[str] = mapped_column(String(24), default="sqlite")  # sqlite | pocketbase
+    backup_type: Mapped[str] = mapped_column(String(24), default="scheduled")  # scheduled | manual | pre_restore
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | staged_local | uploaded | verified | failed | deleted
+    schema_version: Mapped[str] = mapped_column(String(64), default="")
+    db_change_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    original_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    compressed_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    encrypted_size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256_plaintext: Mapped[str] = mapped_column(String(64), default="")
+    sha256_encrypted: Mapped[str] = mapped_column(String(64), default="")
+    encryption_meta_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    manifest_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    local_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    pb_record_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None, index=True)
+    pb_file_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
+    pb_backup_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, default=None)
+    secondary_location: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    verification_status: Mapped[str] = mapped_column(String(24), default="unverified", index=True)  # verified | failed | unverified
+    verification_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    integrity_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    fk_check_ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    includes_external_assets: Mapped[bool] = mapped_column(Boolean, default=False)
+    retention_tier: Mapped[str] = mapped_column(String(16), default="hourly")  # hourly | daily | weekly | pinned
+    is_protected: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    uploaded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+
+
+class BackupJob(Base):
+    __tablename__ = "backup_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    direction: Mapped[str] = mapped_column(String(24), index=True)  # sqlite_to_pb | pb_to_local | upload_staged | retention_cleanup
+    trigger: Mapped[str] = mapped_column(String(24), default="scheduled")  # scheduled | manual | retry | pre_restore
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending | running | retry_wait | completed | failed | skipped
+    dedupe_key: Mapped[str] = mapped_column(String(96), default="", index=True)
+    backup_record_id: Mapped[Optional[int]] = mapped_column(ForeignKey("backup_records.id", ondelete="SET NULL"), nullable=True, default=None)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None, index=True)
+    result_summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    requested_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+
+
+class BackupAuditLog(Base):
+    __tablename__ = "backup_audit_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    action: Mapped[str] = mapped_column(String(48), index=True)
+    actor_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    actor_username: Mapped[str] = mapped_column(String(64), default="system")
+    backup_uid: Mapped[Optional[str]] = mapped_column(String(80), nullable=True, default=None, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="ok")
+    detail_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
 
 

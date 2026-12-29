@@ -302,7 +302,20 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_no_cache_headers(request, call_next):
-    """Prevent shared network proxies or browsers from caching authenticated API responses."""
+    """Prevent shared network proxies or browsers from caching authenticated API responses,
+    and enforce brief maintenance mode during atomic production database restore swaps.
+    """
+    from fastapi.responses import JSONResponse
+    from .backup_service import is_maintenance_mode
+
+    if is_maintenance_mode() and not (
+        request.url.path == "/api/health" or request.url.path.startswith("/api/admin/backups")
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Database restoration maintenance in progress. Please retry shortly."},
+        )
+
     response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"

@@ -22,6 +22,7 @@ if is_sqlite:
         cur.execute("PRAGMA journal_mode=WAL")      # concurrent readers + one writer
         cur.execute("PRAGMA synchronous=NORMAL")
         cur.execute("PRAGMA foreign_keys=ON")
+        cur.execute("PRAGMA busy_timeout=15000")    # bounded wait under concurrent writes/backups
         cur.execute("PRAGMA cache_size=-8000")      # ~8 MB page cache, keeps RAM low
         cur.close()
 

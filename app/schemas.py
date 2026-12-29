@@ -872,5 +872,35 @@ class ClientRenderErrorReport(BaseModel):
     message: str = Field(default="", max_length=400)
 
 
+# ==========================================
+# AUTOMATED DATABASE BACKUP & RECOVERY
+# ==========================================
+class BackupConfigUpdate(BaseModel):
+    auto_backup_enabled: Optional[bool] = None
+    sqlite_to_pb_enabled: Optional[bool] = None
+    pb_to_local_enabled: Optional[bool] = None
+    sqlite_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
+    pb_interval_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    retain_hourly_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    retain_daily_days: Optional[int] = Field(default=None, ge=1, le=90)
+    retain_weekly_weeks: Optional[int] = Field(default=None, ge=1, le=52)
+    max_local_storage_mb: Optional[int] = Field(default=None, ge=50, le=50000)
+    max_remote_storage_mb: Optional[int] = Field(default=None, ge=50, le=100000)
+    min_free_disk_mb: Optional[int] = Field(default=None, ge=64, le=20000)
+    secondary_backup_dir: Optional[str] = Field(default=None, max_length=500)
+
+
+class BackupRunRequest(BaseModel):
+    direction: Literal["sqlite_to_pb", "pb_to_local", "both", "upload_staged"] = "sqlite_to_pb"
+    force: bool = True
+    synchronous: bool = True
+
+
+class ApplyBackupRestoreRequest(BaseModel):
+    approve_production_restore: bool = False
+    confirmation_code: str = ""
+
+
+
 
 
