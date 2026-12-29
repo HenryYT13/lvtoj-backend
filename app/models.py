@@ -104,6 +104,9 @@ class Problem(Base):
     integrity_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | INVALID | UNVERIFIED
     integrity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
     last_validated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    statement_integrity_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | REPAIRED | NEEDS_REVIEW | INVALID | UNVERIFIED
+    statement_integrity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    statement_last_validated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -557,6 +560,69 @@ class SubmissionRejudgeLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
 
     submission: Mapped[Submission] = relationship()
+    problem: Mapped[Problem] = relationship()
+
+
+# ==========================================
+# PROBLEM STATEMENT MARKDOWN/LATEX INTEGRITY
+# ==========================================
+class StatementValidationJob(Base):
+    __tablename__ = "statement_validation_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="manual")
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending | running | completed | failed | retry_wait | cancelled
+    version_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    auto_repair: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None, index=True)
+    requested_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problem: Mapped[Problem] = relationship()
+
+
+class StatementIntegrityFinding(Base):
+    __tablename__ = "statement_integrity_findings"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[Optional[int]] = mapped_column(ForeignKey("statement_validation_jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    field: Mapped[str] = mapped_column(String(32), default="statement_md")  # statement_md | statement_md_en | editorial_md
+    status: Mapped[str] = mapped_column(String(16), default="NEEDS_REVIEW", index=True)  # VERIFIED | REPAIRED | NEEDS_REVIEW | INVALID
+    error_categories_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    issues_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    original_content: Mapped[str] = mapped_column(Text, default="")
+    proposed_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    source_content_hash: Mapped[str] = mapped_column(String(64), default="")
+    change_classification: Mapped[str] = mapped_column(String(24), default="presentation_only")  # presentation_only | semantic_risk
+    repair_state: Mapped[str] = mapped_column(String(24), default="none", index=True)  # none | proposed | staged_contest | applied | dismissed | rolled_back
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problem: Mapped[Problem] = relationship()
+
+
+class StatementRepairRevision(Base):
+    __tablename__ = "statement_repair_revisions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    finding_id: Mapped[Optional[int]] = mapped_column(ForeignKey("statement_integrity_findings.id", ondelete="SET NULL"), nullable=True)
+    field: Mapped[str] = mapped_column(String(32), default="statement_md")
+    original_content: Mapped[str] = mapped_column(Text, default="")
+    repaired_content: Mapped[str] = mapped_column(Text, default="")
+    change_classification: Mapped[str] = mapped_column(String(24), default="presentation_only")
+    applied_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    applied_automatically: Mapped[bool] = mapped_column(Boolean, default=False)
+    rolled_back_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    rolled_back_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
     problem: Mapped[Problem] = relationship()
 
 

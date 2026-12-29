@@ -842,5 +842,35 @@ class RollbackRepairRequest(BaseModel):
     rejudge_affected: bool = True
 
 
+class AutoStatementValidationUpdate(BaseModel):
+    auto_statement_validation: bool
+
+
+class StatementCheckRequest(BaseModel):
+    content: str = ""
+    lang: Literal["vi", "en"] = "vi"
+
+
+class ValidateStatementRequest(BaseModel):
+    auto_repair: bool = False
+    force: bool = False
+    synchronous: bool = False
+
+
+class ApplyStatementRepairsRequest(BaseModel):
+    finding_ids: Optional[List[int]] = None
+    approve_contest_changes: bool = False
+    approve_semantic_changes: bool = False
+
+
+class RollbackStatementRepairRequest(BaseModel):
+    revision_id: Optional[int] = None
+
+
+class ClientRenderErrorReport(BaseModel):
+    field: Literal["statement_md", "statement_md_en", "editorial_md"] = "statement_md"
+    message: str = Field(default="", max_length=400)
+
+
 
 

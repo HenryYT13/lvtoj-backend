@@ -23,10 +23,18 @@ from ..export_service import build_problems_docx, build_themis_zip
 from ..math_utils import normalize_math_markdown
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
 from ..subtask_service import compute_subtask_assignments, get_problem_subtasks, parse_subtasks_from_statement
+from ..statement_integrity_service import (
+    analyze_statement_content,
+    classify_statement_change,
+    enqueue_statement_validation_job,
+    maybe_enqueue_statement_validation,
+    normalize_statement_deterministic,
+)
 from ..test_integrity_service import maybe_enqueue_on_mutation
 from ..testgen_service import generate_tests_with_groq, generate_verified_tests_with_ai
 from ..schemas import (
     BulkProblemCreateRequest,
+    ClientRenderErrorReport,
     DirectoryImportRequest,
     DirectoryScanRequest,
     GenerateTestsRequest,
@@ -403,6 +411,7 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), admin: Us
     db.refresh(p)
     if tcs:
         maybe_enqueue_on_mutation(db, p.id, trigger="test_created", requested_by=admin.id)
+    maybe_enqueue_statement_validation(db, p.id, trigger="problem_created", requested_by=admin.id)
     return _to_out(p)
 
 
@@ -425,6 +434,7 @@ def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db),
             )
         )
 
+    old_stmt_md = p.statement_md or ""
     if "io_filename" in data:
         data["io_filename"] = _norm_io(data["io_filename"])
     for k, v in data.items():
@@ -436,16 +446,22 @@ def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db),
             if tc.id in sub_map:
                 tc.subtask = int(sub_map[tc.id]) if sub_map[tc.id] is not None else None
 
-    integrity_changed = any(
-        k in data for k in ("statement_md", "subtask_config", "sample_input", "sample_output", "io_filename")
-    )
-    if integrity_changed or isinstance(tc_subtasks, list):
+    stmt_edited = any(k in data for k in ("statement_md", "statement_md_en", "editorial_md"))
+    semantic_test_trigger = any(k in data for k in ("subtask_config", "sample_input", "sample_output", "io_filename")) or isinstance(tc_subtasks, list)
+    if "statement_md" in data and classify_statement_change(old_stmt_md, p.statement_md or "") == "semantic_risk":
+        semantic_test_trigger = True
+
+    if stmt_edited:
+        p.statement_integrity_status = "UNVERIFIED"
+    if semantic_test_trigger:
         p.integrity_status = "UNVERIFIED"
 
     db.commit()
     db.refresh(p)
-    if integrity_changed or isinstance(tc_subtasks, list):
+    if semantic_test_trigger:
         maybe_enqueue_on_mutation(db, p.id, trigger="problem_changed", requested_by=admin.id)
+    if stmt_edited:
+        maybe_enqueue_statement_validation(db, p.id, trigger="problem_edited", requested_by=admin.id)
     return _to_out(p)
 
 
@@ -586,7 +602,7 @@ def import_themis_dir(body: DirectoryImportRequest, db: Session = Depends(get_db
 
 
 @router.post("/bulk-create", status_code=201)
-def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     results = []
     for item in body.problems:
         data = item.model_dump(exclude={"test_cases"})
@@ -619,6 +635,9 @@ def bulk_create_problems(body: BulkProblemCreateRequest, db: Session = Depends(g
                 tc.subtask = sid
         p.test_cases = tcs
         db.commit()
+        if tcs:
+            maybe_enqueue_on_mutation(db, p.id, trigger="problem_imported", requested_by=admin.id)
+        maybe_enqueue_statement_validation(db, p.id, trigger="problem_imported", requested_by=admin.id)
         results.append({"id": p.id, "code": p.code, "title": p.title, "test_count": len(p.test_cases)})
     return results
 
@@ -645,17 +664,34 @@ async def extract_pdf_markdown(
             pdf_path=tmp_path,
             api_key=api_key or None,
         )
+        prob_items = results.get("problems", []) if isinstance(results, dict) else (results or [])
+        # Validate & deterministically normalize every AI-extracted problem statement before persistence
+        for item in prob_items:
+            if not isinstance(item, dict):
+                continue
+            for field, lg in (("markdown", "vi"), ("markdown_en", "en")):
+                raw_md = item.get(field)
+                if not raw_md:
+                    continue
+                analysis = analyze_statement_content(raw_md, lang=lg)
+                if analysis["status"] == "REPAIRED" and analysis["change_classification"] == "presentation_only":
+                    item[field] = analysis["proposed_content"]
+                item[f"{field}_integrity"] = {
+                    "status": analysis["status"],
+                    "error_categories": analysis["error_categories"],
+                    "issues": analysis["issues_after"] if analysis["status"] == "REPAIRED" else analysis["issues_before"],
+                }
         if isinstance(results, dict):
             return {
                 "filename": file.filename,
-                "count": len(results.get("problems", [])),
+                "count": len(prob_items),
                 "exam_info": results.get("exam_info", {}),
-                "problems": results.get("problems", []),
+                "problems": prob_items,
             }
         return {
             "filename": file.filename,
-            "count": len(results),
-            "problems": results,
+            "count": len(prob_items),
+            "problems": prob_items,
         }
     except Exception as e:
         raise HTTPException(500, f"Lỗi khi trích xuất tài liệu đề thi: {str(e)}")
@@ -1088,6 +1124,37 @@ def vote_difficulty(
         )
     db.commit()
     return get_difficulty_votes(problem_id, db, current_user)
+
+
+_render_error_last_seen: dict[int, float] = {}
+
+
+@router.post("/{pid}/render-error")
+def report_client_render_error(
+    pid: str,
+    body: ClientRenderErrorReport,
+    db: Session = Depends(get_db),
+):
+    """Lightweight throttled telemetry hook when frontend KaTeX isolates a rendering error.
+
+    Queues a deduplicated background statement validation job (read-only/no-op if already queued).
+    """
+    import time
+
+    p = _get(db, pid)
+    now_mono = time.monotonic()
+    last = _render_error_last_seen.get(p.id, 0.0)
+    if now_mono - last < 60.0:
+        return {"queued": False, "throttled": True}
+    _render_error_last_seen[p.id] = now_mono
+    job = enqueue_statement_validation_job(
+        db,
+        p.id,
+        trigger="client_render_error",
+        auto_repair=False,
+        force=False,
+    )
+    return {"queued": bool(job), "job_id": job.id if job else None}
 
 
 

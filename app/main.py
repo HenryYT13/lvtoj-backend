@@ -60,6 +60,12 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN integrity_hash VARCHAR(64)"))
         if "last_validated_at" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN last_validated_at DATETIME"))
+        if "statement_integrity_status" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN statement_integrity_status VARCHAR(16) DEFAULT 'UNVERIFIED'"))
+        if "statement_integrity_hash" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN statement_integrity_hash VARCHAR(64)"))
+        if "statement_last_validated_at" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN statement_last_validated_at DATETIME"))
         # Allow duplicate problem codes distinguished by id
         idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
         for idx_row in idxs:

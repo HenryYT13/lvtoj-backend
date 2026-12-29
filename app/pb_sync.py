@@ -193,7 +193,18 @@ def sync_from_pocketbase(SessionLocal) -> None:
             return
 
         with SessionLocal() as db:
-            # Hydrate local SQL DB (SQLite/MySQL fail-safe) from PocketBase (PocketBase is source of truth)
+            # Safety guard: NEVER wipe local SQLite data if local DB already has problems/users
+            # (prevents data loss when PocketBase was offline while records were created locally).
+            local_prob_cnt = db.query(Problem).count()
+            local_user_cnt = db.query(User).count()
+            if local_prob_cnt > 0 or local_user_cnt > 0:
+                print(
+                    f"[PocketBase] Local SQL DB already hydrated ({local_user_cnt} users, {local_prob_cnt} problems); "
+                    "skipping destructive full wipe on startup."
+                )
+                return
+
+            # Hydrate empty local SQL DB from PocketBase
             dialect = db.bind.dialect.name if db.bind else ""
             if dialect == "sqlite":
                 db.execute(text("PRAGMA foreign_keys=OFF"))

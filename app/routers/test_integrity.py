@@ -12,6 +12,9 @@ from ..auth import require_admin
 from ..database import get_db
 from ..models import (
     Problem,
+    StatementIntegrityFinding,
+    StatementRepairRevision,
+    StatementValidationJob,
     Submission,
     SubmissionRejudgeLog,
     TestCase,
@@ -22,10 +25,31 @@ from ..models import (
 )
 from ..schemas import (
     ApplyRepairsRequest,
+    ApplyStatementRepairsRequest,
+    AutoStatementValidationUpdate,
     AutoValidationSettingUpdate,
     ProblemIntegrityConfigUpdate,
     RollbackRepairRequest,
+    RollbackStatementRepairRequest,
+    StatementCheckRequest,
     ValidateProblemRequest,
+    ValidateStatementRequest,
+)
+from ..statement_integrity_service import (
+    RENDERER_CONFIG_VERSION,
+    analyze_statement_content,
+    apply_statement_repairs,
+    build_unified_diff,
+    bulk_apply_safe_statement_repairs,
+    dismiss_statement_finding,
+    enqueue_statement_validation_job,
+    get_auto_statement_validation_record,
+    get_statement_last_audit,
+    is_auto_statement_validation_enabled,
+    process_single_statement_job,
+    queue_unverified_statements_incremental,
+    rollback_statement_repair,
+    set_auto_statement_validation_enabled,
 )
 from ..test_integrity_service import (
     JudgeOfflineError,
@@ -581,3 +605,372 @@ def rejudge_problem_affected_submissions(
         rejudged_by=admin.id,
         synchronous=synchronous,
     )
+
+
+# ==========================================
+# PROBLEM STATEMENT MARKDOWN/LATEX INTEGRITY
+# ==========================================
+def _serialize_stmt_finding(f: StatementIntegrityFinding, p: Optional[Problem] = None) -> Dict[str, Any]:
+    prob = p or f.problem
+    diff = build_unified_diff(f.original_content, f.proposed_content, label=f.field) if f.proposed_content else []
+    return {
+        "id": f.id,
+        "job_id": f.job_id,
+        "problem_id": f.problem_id,
+        "problem_code": prob.code if prob else "",
+        "problem_title": prob.title if prob else "",
+        "field": f.field,
+        "status": f.status,
+        "error_categories": _safe_json(f.error_categories_json, []),
+        "issues": _safe_json(f.issues_json, []),
+        "original_content": f.original_content,
+        "proposed_content": f.proposed_content,
+        "diff": diff,
+        "source_content_hash": f.source_content_hash,
+        "change_classification": f.change_classification,
+        "repair_state": f.repair_state,
+        "created_at": f.created_at.isoformat() if f.created_at else None,
+        "updated_at": f.updated_at.isoformat() if f.updated_at else None,
+    }
+
+
+def _serialize_stmt_job(j: StatementValidationJob, problem_map: Optional[Dict[int, Problem]] = None) -> Dict[str, Any]:
+    prob = problem_map.get(j.problem_id) if problem_map else j.problem
+    return {
+        "id": j.id,
+        "problem_id": j.problem_id,
+        "problem_code": prob.code if prob else "",
+        "trigger": j.trigger,
+        "status": j.status,
+        "version_hash": j.version_hash,
+        "auto_repair": bool(j.auto_repair),
+        "attempts": j.attempts,
+        "max_attempts": j.max_attempts,
+        "summary": _safe_json(j.summary_json, None),
+        "error_message": j.error_message,
+        "created_at": j.created_at.isoformat() if j.created_at else None,
+        "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+    }
+
+
+@router.get("/statements/settings")
+def get_statement_validation_settings(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    rec = get_auto_statement_validation_record(db)
+    updated_by_username = None
+    if rec and rec.updated_by:
+        u = db.get(User, rec.updated_by)
+        updated_by_username = u.username if u else None
+    return {
+        "auto_statement_validation": is_auto_statement_validation_enabled(db),
+        "renderer_version": RENDERER_CONFIG_VERSION,
+        "updated_at": rec.updated_at.isoformat() if rec and rec.updated_at else None,
+        "updated_by": updated_by_username,
+        "last_audit_at": get_statement_last_audit(db),
+    }
+
+
+@router.put("/statements/settings")
+def update_statement_validation_settings(
+    body: AutoStatementValidationUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    rec = set_auto_statement_validation_enabled(db, body.auto_statement_validation, updated_by=admin.id)
+    queued_now = 0
+    if body.auto_statement_validation:
+        queued_now = queue_unverified_statements_incremental(db, limit=15, trigger="auto_queue")
+    return {
+        "auto_statement_validation": body.auto_statement_validation,
+        "queued_problems": queued_now,
+        "renderer_version": RENDERER_CONFIG_VERSION,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+        "updated_by": admin.username,
+        "last_audit_at": get_statement_last_audit(db),
+    }
+
+
+@router.post("/statements/check")
+def check_statement_live(
+    body: StatementCheckRequest,
+    _: User = Depends(require_admin),
+):
+    """Immediate stateless validation & safe repair preview for the Admin Problem Editor."""
+    return analyze_statement_content(body.content, lang=body.lang)
+
+
+@router.get("/statements/overview")
+def get_statement_integrity_overview(
+    status_filter: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Admin overview of Markdown & LaTeX formatting integrity across all problems."""
+    # Lightweight metadata query (avoid loading all statement bodies simultaneously into RAM)
+    rows = db.execute(
+        select(
+            Problem.id,
+            Problem.code,
+            Problem.title,
+            Problem.statement_integrity_status,
+            Problem.statement_last_validated_at,
+        ).order_by(Problem.id.asc())
+    ).all()
+
+    status_counts = {"VERIFIED": 0, "REPAIRED": 0, "NEEDS_REVIEW": 0, "INVALID": 0, "UNVERIFIED": 0}
+    prob_meta_map: Dict[int, Dict[str, Any]] = {}
+    for pid, code, title, st, last_at in rows:
+        s_norm = (st or "UNVERIFIED").upper()
+        status_counts[s_norm if s_norm in status_counts else "UNVERIFIED"] += 1
+        prob_meta_map[pid] = {
+            "id": pid,
+            "code": code,
+            "title": title,
+            "statement_integrity_status": s_norm,
+            "statement_last_validated_at": last_at.isoformat() if last_at else None,
+        }
+
+    pending_jobs = int(
+        db.scalar(
+            select(func.count(StatementValidationJob.id)).where(
+                StatementValidationJob.status.in_(["pending", "running", "retry_wait"])
+            )
+        )
+        or 0
+    )
+
+    findings = list(
+        db.scalars(
+            select(StatementIntegrityFinding)
+            .order_by(StatementIntegrityFinding.updated_at.desc(), StatementIntegrityFinding.id.desc())
+            .limit(200)
+        ).all()
+    )
+
+    cat_counts: Dict[str, int] = {}
+    open_by_prob: Dict[int, int] = {}
+    safe_proposed_by_prob: Dict[int, int] = {}
+    for f in findings:
+        cats = _safe_json(f.error_categories_json, [])
+        if f.repair_state in ("none", "proposed", "staged_contest"):
+            open_by_prob[f.problem_id] = open_by_prob.get(f.problem_id, 0) + 1
+            for c in cats:
+                cat_counts[c] = cat_counts.get(c, 0) + 1
+        if f.repair_state in ("proposed", "staged_contest") and f.proposed_content:
+            safe_proposed_by_prob[f.problem_id] = safe_proposed_by_prob.get(f.problem_id, 0) + 1
+
+    problem_list = []
+    for pid, meta in prob_meta_map.items():
+        if status_filter and status_filter.upper() != "ALL" and meta["statement_integrity_status"] != status_filter.upper():
+            continue
+        contests = get_affected_contests(db, pid)
+        problem_list.append({
+            **meta,
+            "open_findings": open_by_prob.get(pid, 0),
+            "proposed_repairs": safe_proposed_by_prob.get(pid, 0),
+            "affected_contests": contests,
+        })
+
+    recent_jobs = list(
+        db.scalars(select(StatementValidationJob).order_by(StatementValidationJob.created_at.desc()).limit(30)).all()
+    )
+    prob_obj_map = {p.id: p for p in db.scalars(select(Problem).where(Problem.id.in_({f.problem_id for f in findings} | {j.problem_id for j in recent_jobs}))).all()} if (findings or recent_jobs) else {}
+
+    return {
+        "auto_statement_validation": is_auto_statement_validation_enabled(db),
+        "renderer_version": RENDERER_CONFIG_VERSION,
+        "last_audit_at": get_statement_last_audit(db),
+        "totals": {
+            "total_problems": len(rows),
+            "verified": status_counts["VERIFIED"],
+            "repaired": status_counts["REPAIRED"],
+            "needs_review": status_counts["NEEDS_REVIEW"],
+            "invalid": status_counts["INVALID"],
+            "unverified": status_counts["UNVERIFIED"],
+            "pending_jobs": pending_jobs,
+            "safe_repairs_available": sum(safe_proposed_by_prob.values()),
+        },
+        "error_categories": cat_counts,
+        "problems": problem_list,
+        "findings": [_serialize_stmt_finding(f, prob_obj_map.get(f.problem_id)) for f in findings],
+        "recent_jobs": [_serialize_stmt_job(j, prob_obj_map) for j in recent_jobs],
+    }
+
+
+@router.get("/statements/problems/{pid}")
+def get_problem_statement_integrity_detail(
+    pid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    findings = list(
+        db.scalars(
+            select(StatementIntegrityFinding)
+            .where(StatementIntegrityFinding.problem_id == p.id)
+            .order_by(StatementIntegrityFinding.id.desc())
+            .limit(50)
+        ).all()
+    )
+    revisions = list(
+        db.scalars(
+            select(StatementRepairRevision)
+            .where(StatementRepairRevision.problem_id == p.id)
+            .order_by(StatementRepairRevision.id.desc())
+            .limit(50)
+        ).all()
+    )
+    jobs = list(
+        db.scalars(
+            select(StatementValidationJob)
+            .where(StatementValidationJob.problem_id == p.id)
+            .order_by(StatementValidationJob.id.desc())
+            .limit(20)
+        ).all()
+    )
+    contests = get_affected_contests(db, p.id)
+    return {
+        "problem": {
+            "id": p.id,
+            "code": p.code,
+            "title": p.title,
+            "statement_integrity_status": getattr(p, "statement_integrity_status", "UNVERIFIED") or "UNVERIFIED",
+            "statement_last_validated_at": p.statement_last_validated_at.isoformat() if getattr(p, "statement_last_validated_at", None) else None,
+        },
+        "requires_contest_approval": any(c["requires_approval"] for c in contests),
+        "affected_contests": contests,
+        "findings": [_serialize_stmt_finding(f, p) for f in findings],
+        "revisions": [
+            {
+                "id": r.id,
+                "field": r.field,
+                "change_classification": r.change_classification,
+                "applied_automatically": bool(r.applied_automatically),
+                "rolled_back_at": r.rolled_back_at.isoformat() if r.rolled_back_at else None,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "diff": build_unified_diff(r.original_content, r.repaired_content, label=r.field),
+            }
+            for r in revisions
+        ],
+        "jobs": [_serialize_stmt_job(j, {p.id: p}) for j in jobs],
+    }
+
+
+@router.post("/statements/problems/{pid}/validate")
+def trigger_statement_validation(
+    pid: int,
+    body: Optional[ValidateStatementRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or ValidateStatementRequest()
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    job = enqueue_statement_validation_job(
+        db,
+        p.id,
+        trigger="manual",
+        auto_repair=req.auto_repair,
+        requested_by=admin.id,
+        force=req.force or True,
+    )
+    if not job:
+        return {"status": "already_verified", "problem_id": p.id}
+
+    if req.synchronous:
+        result = process_single_statement_job(db, job.id)
+        db.refresh(job)
+        return {"status": job.status, "job": _serialize_stmt_job(job, {p.id: p}), "result": result}
+    return {"status": "queued", "job": _serialize_stmt_job(job, {p.id: p})}
+
+
+@router.post("/statements/validate-all")
+def trigger_validate_all_statements(
+    force: bool = Query(default=False),
+    synchronous: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    pids = list(db.scalars(select(Problem.id).order_by(Problem.id.asc())).all())
+    queued_ids = []
+    completed = 0
+    for pid in pids:
+        job = enqueue_statement_validation_job(
+            db,
+            pid,
+            trigger="manual_audit_all",
+            auto_repair=False,
+            requested_by=admin.id,
+            force=force,
+        )
+        if job:
+            queued_ids.append(job.id)
+            if synchronous:
+                process_single_statement_job(db, job.id)
+                completed += 1
+    return {"status": "completed" if synchronous else "queued", "queued_jobs": len(queued_ids), "completed": completed}
+
+
+@router.post("/statements/bulk-apply-safe")
+def bulk_apply_safe_repairs_endpoint(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    return bulk_apply_safe_statement_repairs(db, admin_id=admin.id)
+
+
+@router.post("/statements/problems/{pid}/apply")
+def apply_problem_statement_repairs(
+    pid: int,
+    body: Optional[ApplyStatementRepairsRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or ApplyStatementRepairsRequest()
+    try:
+        return apply_statement_repairs(
+            db,
+            pid,
+            finding_ids=req.finding_ids,
+            approve_contest_changes=req.approve_contest_changes,
+            approve_semantic_changes=req.approve_semantic_changes,
+            admin_id=admin.id,
+        )
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/statements/problems/{pid}/findings/{fid}/dismiss")
+def dismiss_problem_statement_finding(
+    pid: int,
+    fid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    try:
+        return dismiss_statement_finding(db, pid, fid)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/statements/problems/{pid}/rollback")
+def rollback_problem_statement_repair(
+    pid: int,
+    body: Optional[RollbackStatementRepairRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or RollbackStatementRepairRequest()
+    try:
+        return rollback_statement_repair(db, pid, revision_id=req.revision_id, admin_id=admin.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
