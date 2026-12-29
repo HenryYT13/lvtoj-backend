@@ -21,6 +21,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -61,6 +62,11 @@ from .test_integrity_service import (
 
 _groq_key_idx = 0
 _key_lock = threading.Lock()
+_cache_lock = threading.Lock()
+_SPEC_CACHE: Dict[str, Dict[str, Any]] = {}
+_VALIDATION_CACHE: Dict[Tuple[str, str], Tuple[bool, str]] = {}
+_MAX_SPEC_CACHE = 64
+_MAX_VALIDATION_CACHE = 2048
 
 TEST_CATEGORIES = (
     "basic",
@@ -454,6 +460,97 @@ def _run_programmatic_generator_in_sandbox(
         return []
 
 
+def _validate_inputs_batch_in_sandbox(
+    *,
+    validator_code: str,
+    inputs: List[str],
+    db: Optional[Session] = None,
+) -> Tuple[List[Tuple[bool, str]], bool]:
+    """Validate all candidate inputs in ONE batched /judge sandbox call instead of N /run spawns.
+    Returns `(results_per_input, judge_offline)`. Uses `_VALIDATION_CACHE` by `(validator_hash, input_hash)`.
+    """
+    if not validator_code or not validator_code.strip() or not inputs:
+        return [(True, "ok") for _ in inputs], False
+
+    v_hash = hashlib.sha256(validator_code.encode("utf-8")).hexdigest()[:16]
+    results: List[Optional[Tuple[bool, str]]] = [None] * len(inputs)
+    uncached_indices: List[int] = []
+
+    with _cache_lock:
+        for i, inp in enumerate(inputs):
+            key = (v_hash, _input_hash(inp))
+            if key in _VALIDATION_CACHE:
+                results[i] = _VALIDATION_CACHE[key]
+            else:
+                uncached_indices.append(i)
+
+    if not uncached_indices:
+        return [r if r is not None else (True, "ok") for r in results], False
+
+    # Wrap validator_code to support BOTH `def validate(input_data)` and standalone `sys.stdin` scripts
+    # in ONE batched /judge sandbox call.
+    wrapper_code = (
+        "import io as _io, sys as _sys\n"
+        "_raw = _sys.stdin.read()\n"
+        "_ns = {'__name__': '__main__'}\n"
+        f"_vsrc = {json.dumps(validator_code)}\n"
+        "try:\n"
+        "    _sys.stdin = _io.StringIO(_raw)\n"
+        "    exec(compile(_vsrc, '<validator>', 'exec'), _ns)\n"
+        "    if 'validate' in _ns:\n"
+        "        _r = _ns['validate'](_raw)\n"
+        "        if isinstance(_r, tuple):\n"
+        "            _ok, _msg = bool(_r[0]), str(_r[1] if len(_r) > 1 else '')\n"
+        "        else:\n"
+        "            _ok, _msg = bool(_r), ('ok' if _r else 'validation failed')\n"
+        "        print('OK' if _ok else f'ERR:{_msg}')\n"
+        "    else:\n"
+        "        print('OK')\n"
+        "except SystemExit as _se:\n"
+        "    _code = _se.code if isinstance(_se.code, int) else (0 if _se.code is None else 1)\n"
+        "    print('OK' if _code == 0 else f'ERR:exit {_code}')\n"
+        "except Exception as _e:\n"
+        "    print(f'ERR:{_e}')\n"
+    )
+    batch_payload = [
+        {"id": idx + 1, "input_data": inputs[idx], "expected_output": "OK"}
+        for idx in uncached_indices
+    ]
+    try:
+        res = run_batch_in_sandbox(
+            language="python3",
+            source_code=wrapper_code,
+            inputs=batch_payload,
+            time_limit_ms=2000,
+            memory_limit_mb=256,
+            db=db,
+            respect_contestant_priority=False,
+        )
+        if res.get("verdict") == "CE":
+            err = (res.get("compile_output") or "validator syntax error")[:160]
+            for idx in uncached_indices:
+                results[idx] = (False, err)
+        else:
+            test_results = res.get("test_results") or []
+            for idx, tr in zip(uncached_indices, test_results):
+                out = (tr.get("output") or "").strip()
+                if tr.get("verdict") == "AC" or out == "OK":
+                    val_res = (True, "ok")
+                elif out.startswith("ERR:"):
+                    val_res = (False, out[4:].strip() or "validator rejected")
+                else:
+                    val_res = (False, (tr.get("stderr") or out or "validator rejected")[:160])
+                results[idx] = val_res
+                with _cache_lock:
+                    if len(_VALIDATION_CACHE) >= _MAX_VALIDATION_CACHE:
+                        _VALIDATION_CACHE.clear()
+                    _VALIDATION_CACHE[(v_hash, _input_hash(inputs[idx]))] = val_res
+    except JudgeOfflineError:
+        return [(False, "Judge worker offline") for _ in inputs], True
+
+    return [r if r is not None else (False, "validator no result") for r in results], False
+
+
 def verify_and_build_generated_tests(
     bundle: Dict[str, Any],
     *,
@@ -507,8 +604,9 @@ def verify_and_build_generated_tests(
             "verification_notes": ["No candidate test inputs were generated."],
         }
 
-    # Step 1: Deduplicate + Validate candidate inputs
+    # Step 1: Deduplicate + Validate candidate inputs (batched in 1 sandbox call!)
     judge_offline = False
+    pre_valid: List[Dict[str, Any]] = []
     for idx, item in enumerate(raw_inputs, 1):
         inp = str(item.get("input_data", "")).replace("\r\n", "\n").strip()
         if not inp:
@@ -525,17 +623,25 @@ def verify_and_build_generated_tests(
             rejected_count += 1
             notes.append(f"Rejected input #{idx}: {msg_c}")
             continue
-        if validator_py and not judge_offline:
-            try:
-                ok_v, msg_v = validate_input_with_code(validator_code=validator_py, input_data=inp, db=db)
+        pre_valid.append({**item, "input_data": inp})
+
+    if validator_py and pre_valid and not judge_offline:
+        val_results, judge_offline = _validate_inputs_batch_in_sandbox(
+            validator_code=validator_py,
+            inputs=[it["input_data"] for it in pre_valid],
+            db=db,
+        )
+        if judge_offline:
+            notes.append("Judge worker offline during input validation; inputs could not be sandbox-verified.")
+        else:
+            for idx, (item, (ok_v, msg_v)) in enumerate(zip(pre_valid, val_results), 1):
                 if not ok_v:
                     rejected_count += 1
                     notes.append(f"Rejected input #{idx} (validator): {msg_v}")
-                    continue
-            except JudgeOfflineError:
-                judge_offline = True
-                notes.append("Judge worker offline during input validation; inputs could not be sandbox-verified.")
-        valid_inputs.append({**item, "input_data": inp})
+                else:
+                    valid_inputs.append(item)
+    else:
+        valid_inputs = pre_valid
 
     if not valid_inputs:
         return {
@@ -801,19 +907,19 @@ def select_exact_coverage_tests(
 def _build_initial_spec_prompt(statement_md: str, batch_size: int, custom_prompt: Optional[str]) -> str:
     extra = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     return f"""You are a competitive programming test engineering expert.
-Read the problem statement carefully and return ONLY ONE valid JSON object with:
-1. "constraints": JSON object of numeric constraints (optional keys: "array_first_token_is_count", "first_int_min", "first_int_max", "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64").
-2. "validator_py": Strict Python 3 code defining `validate(input_data: str) -> tuple[bool, str]` checking exact format, counts, and bounds.
-3. "solution_py": Optimal, exact Python 3 reference solution reading from `sys.stdin` and writing to `sys.stdout`.
+Read the problem statement and return ONLY ONE valid JSON object with:
+1. "constraints": Compact JSON object of numeric constraints (optional keys: "array_first_token_is_count", "first_int_min", "first_int_max", "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64").
+2. "validator_py": Strict Python 3 code defining `validate(input_data: str) -> tuple[bool, str]` checking format, counts, and bounds.
+3. "solution_py": Optimal, fast Python 3 reference solution reading `sys.stdin` and writing `sys.stdout`.
 4. "brute_py": Independent simple brute-force Python 3 solution reading `sys.stdin` and writing `sys.stdout` for small inputs.
-5. "generator_py": Optional Python 3 code defining `generate_case(category: str, seed: int) -> str` using `random.Random(seed)` that generates valid, compact, distinct test inputs for categories: "basic", "boundary", "special", "random", "max_constraint", "anti_greedy".
-6. "tests": An array of EXACTLY {batch_size} DISTINCT test input objects starting with the statement sample(s) (`is_sample: true`, with `"sample_expected_output"` ONLY for samples from the statement) plus boundary & special edge cases.
+5. "generator_py": REQUIRED Python 3 code defining `generate_case(category: str, seed: int) -> str` using `random.Random(seed)` that deterministically generates valid, distinct test inputs for ALL categories ("basic", "boundary", "special", "random", "max_constraint", "anti_greedy") so we can generate 40+ tests locally without extra AI calls.
+6. "tests": The statement sample test(s) (`is_sample: true`, with `"sample_expected_output"` from the statement) plus up to {min(batch_size, 4)} key edge cases.
 
 CRITICAL RULES:
-- Return ONLY raw valid JSON without markdown explanation.
-- Keep individual test arrays compact so JSON is never truncated.
+- Return ONLY raw valid JSON without prose or markdown fences.
+- Do NOT output 40 large arrays in JSON — put the generation logic in `generator_py`!
 - Never duplicate test inputs or violate constraints.
-- DO NOT invent expected_output for non-sample tests — the sandbox executes solution_py.{extra}
+- DO NOT invent expected_output for non-sample tests — the sandbox executes `solution_py`.{extra}
 
 PROBLEM STATEMENT:
 ---
@@ -828,8 +934,7 @@ JSON SCHEMA:
   "brute_py": "import sys\\n...",
   "generator_py": "import random\\ndef generate_case(category, seed):\\n    rng = random.Random(seed)\\n    return '1\\\\n1'",
   "tests": [
-    {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "category": "basic", "note": "Sample 1"}},
-    {{"input_data": "...", "is_sample": false, "category": "boundary", "note": "Minimum N=1"}}
+    {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "category": "basic", "note": "Sample 1"}}
   ]
 }}
 """
@@ -1218,31 +1323,39 @@ def process_testgen_job(
                 f"Verified {len(staged)}/{job.requested_count}. Generating {max(0, job.requested_count - len(staged))} additional valid test(s)...",
             )
 
-        # Step 2: Programmatic generator inside sandbox (if available & still need tests)
-        if len(staged) < job.requested_count and job.generator_code:
+        # Step 2: Programmatic generator inside sandbox with local deterministic seed retries (0 extra AI calls!)
+        local_gen_round = 0
+        while len(staged) < job.requested_count and job.generator_code and local_gen_round < 3:
+            local_gen_round += 1
             needed = job.requested_count - len(staged)
-            _persist_progress("programmatic_gen", f"Verified {len(staged)}/{job.requested_count}. Running sandboxed programmatic generator for {needed} test(s)...")
+            _persist_progress(
+                "programmatic_gen",
+                f"Verified {len(staged)}/{job.requested_count}. Running local programmatic generator (round {local_gen_round}) for {needed} test(s)...",
+            )
             prog_candidates = _run_programmatic_generator_in_sandbox(
                 job.generator_code,
                 needed=needed,
-                seed_offset=100 * job.attempts + len(staged) + 1,
+                seed_offset=100 * job.attempts + 50 * local_gen_round + len(staged) + 1,
                 subtasks=subtasks,
                 db=db,
             )
-            if prog_candidates:
-                _, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
-                if fatal_ref:
-                    job.error_message = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
-                    _persist_progress("failed", job.error_message, status_override="failed")
-                    job.finished_at = datetime.utcnow()
-                    db.commit()
-                    return serialize_testgen_job(job)
-                if judge_off:
-                    raise JudgeOfflineError("Judge worker offline during programmatic verification")
-                _persist_progress(
-                    "generating_batch",
-                    f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
-                )
+            if not prog_candidates:
+                break
+            added_prog, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
+            if fatal_ref:
+                job.error_message = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
+                _persist_progress("failed", job.error_message, status_override="failed")
+                job.finished_at = datetime.utcnow()
+                db.commit()
+                return serialize_testgen_job(job)
+            if judge_off:
+                raise JudgeOfflineError("Judge worker offline during programmatic verification")
+            _persist_progress(
+                "generating_batch",
+                f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
+            )
+            if added_prog == 0:
+                break
 
         # Step 3: Adaptive LLM completion batches (5-10 tests per batch) until EXACT target reached
         consecutive_empty_batches = 0
