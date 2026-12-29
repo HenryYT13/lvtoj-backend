@@ -45,7 +45,14 @@ from .config import (
     TESTGEN_MAX_BATCH_ROUNDS,
 )
 from .judge_pool import call_judge_http, has_active_judge_configured
-from .models import Problem, ProblemRevision, TestCase, TestGenerationJob, TestRepairRevision
+from .models import (
+    Problem,
+    ProblemRevision,
+    TestCase,
+    TestGenerationJob,
+    TestRepairRevision,
+    VerifiedGeneratorRegistry,
+)
 from .pdf2md_service import strip_student_pii, validate_no_remaining_pii
 from .subtask_service import compute_subtask_assignments, parse_subtasks_from_statement
 from .test_integrity_service import (
@@ -67,6 +74,116 @@ _SPEC_CACHE: Dict[str, Dict[str, Any]] = {}
 _VALIDATION_CACHE: Dict[Tuple[str, str], Tuple[bool, str]] = {}
 _MAX_SPEC_CACHE = 64
 _MAX_VALIDATION_CACHE = 2048
+POLICY_VERSION = "v3.0"
+_PROVIDER_METRICS: Dict[str, Dict[str, Any]] = {}  # key -> {calls, successes, failures, total_ms, cooldown_until}
+
+
+def _record_provider_metric(key: str, *, ok: bool, latency_ms: float, cooldown_sec: float = 0.0) -> None:
+    with _cache_lock:
+        m = _PROVIDER_METRICS.setdefault(
+            key, {"calls": 0, "successes": 0, "failures": 0, "total_ms": 0.0, "cooldown_until": 0.0}
+        )
+        m["calls"] += 1
+        m["total_ms"] += latency_ms
+        if ok:
+            m["successes"] += 1
+            m["cooldown_until"] = 0.0
+        else:
+            m["failures"] += 1
+            if cooldown_sec > 0:
+                m["cooldown_until"] = time.time() + cooldown_sec
+
+
+def _is_provider_cooled_down(key: str) -> bool:
+    with _cache_lock:
+        m = _PROVIDER_METRICS.get(key)
+        if not m:
+            return False
+        return time.time() < m.get("cooldown_until", 0.0)
+
+
+def lookup_verified_generator(db: Session, statement_md: str) -> Optional[VerifiedGeneratorRegistry]:
+    """Look up a persistent, verified generator for `statement_md` matching `POLICY_VERSION`."""
+    cleaned = strip_student_pii(statement_md or "")
+    s_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    reg = db.scalar(
+        select(VerifiedGeneratorRegistry).where(
+            VerifiedGeneratorRegistry.statement_hash == s_hash,
+            VerifiedGeneratorRegistry.is_verified.is_(True),
+            VerifiedGeneratorRegistry.policy_version == POLICY_VERSION,
+        )
+    )
+    return reg
+
+
+def promote_verified_generator(
+    db: Session,
+    job: TestGenerationJob,
+    staged: List[Dict[str, Any]],
+) -> Optional[VerifiedGeneratorRegistry]:
+    """Promote a generator to the persistent registry ONLY after full pipeline verification."""
+    if (
+        not job.generator_code
+        or not job.reference_solution_code
+        or len(staged) != job.requested_count
+        or not all(t.get("integrity_status") == "VERIFIED" for t in staged)
+    ):
+        return None
+
+    s_hash = hashlib.sha256((job.statement_md or "").encode("utf-8")).hexdigest()
+    c_hash = hashlib.sha256((job.constraints_json or "{}").encode("utf-8")).hexdigest()
+    now = datetime.utcnow()
+
+    existing = db.scalar(
+        select(VerifiedGeneratorRegistry).where(VerifiedGeneratorRegistry.statement_hash == s_hash)
+    )
+    cats = {}
+    for t in staged:
+        c = t.get("category") or "random"
+        cats[c] = cats.get(c, 0) + 1
+    evidence = {
+        "verified_count": len(staged),
+        "brute_verified": bool(job.brute_verified),
+        "sample_count": sum(1 for t in staged if t.get("is_sample")),
+        "job_id": job.id,
+    }
+
+    if existing:
+        existing.constraints_hash = c_hash
+        existing.policy_version = POLICY_VERSION
+        existing.version = (existing.version or 1) + 1
+        existing.is_verified = True
+        existing.constraints_json = job.constraints_json
+        existing.generator_code = job.generator_code
+        existing.validator_code = job.validator_code
+        existing.reference_solution_code = job.reference_solution_code
+        existing.brute_solution_code = job.brute_solution_code
+        existing.coverage_metadata_json = json.dumps(cats, ensure_ascii=False)
+        existing.verification_evidence_json = json.dumps(evidence, ensure_ascii=False)
+        existing.updated_at = now
+        db.commit()
+        return existing
+
+    reg = VerifiedGeneratorRegistry(
+        statement_hash=s_hash,
+        constraints_hash=c_hash,
+        policy_version=POLICY_VERSION,
+        version=1,
+        provenance=f"job_{job.id}",
+        is_verified=True,
+        constraints_json=job.constraints_json,
+        generator_code=job.generator_code,
+        validator_code=job.validator_code,
+        reference_solution_code=job.reference_solution_code,
+        brute_solution_code=job.brute_solution_code,
+        coverage_metadata_json=json.dumps(cats, ensure_ascii=False),
+        verification_evidence_json=json.dumps(evidence, ensure_ascii=False),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(reg)
+    db.commit()
+    return reg
 
 TEST_CATEGORIES = (
     "basic",

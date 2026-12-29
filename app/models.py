@@ -742,5 +742,30 @@ class TestGenerationJob(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class VerifiedGeneratorRegistry(Base):
+    """Persistent, versioned registry of verified problem generators & specs."""
+    __tablename__ = "verified_generator_registry"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    statement_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    constraints_hash: Mapped[str] = mapped_column(String(64), index=True)
+    policy_version: Mapped[str] = mapped_column(String(32), default="v3.0")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    provenance: Mapped[str] = mapped_column(String(64), default="ai_verified")
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+    constraints_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    generator_code: Mapped[str] = mapped_column(Text)
+    validator_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    reference_solution_code: Mapped[str] = mapped_column(Text)
+    brute_solution_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    brute_domain_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    verified_seeds_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    coverage_metadata_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    verification_evidence_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 
 
