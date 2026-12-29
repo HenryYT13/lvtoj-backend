@@ -1,0 +1,583 @@
+"""Admin-only Test Case Integrity, Automated Validation, Repair, Rollback & Rejudge API."""
+
+from datetime import datetime
+import json
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..auth import require_admin
+from ..database import get_db
+from ..models import (
+    Problem,
+    Submission,
+    SubmissionRejudgeLog,
+    TestCase,
+    TestIntegrityFinding,
+    TestRepairRevision,
+    TestValidationJob,
+    User,
+)
+from ..schemas import (
+    ApplyRepairsRequest,
+    AutoValidationSettingUpdate,
+    ProblemIntegrityConfigUpdate,
+    RollbackRepairRequest,
+    ValidateProblemRequest,
+)
+from ..test_integrity_service import (
+    JudgeOfflineError,
+    apply_verified_repairs,
+    compute_problem_integrity_hash,
+    count_affected_submissions,
+    enqueue_validation_job,
+    get_affected_contests,
+    get_auto_test_validation_record,
+    get_last_successful_audit,
+    is_auto_test_validation_enabled,
+    maybe_enqueue_on_mutation,
+    process_single_validation_job,
+    queue_targeted_rejudge_for_problem,
+    queue_unverified_problems_incremental,
+    rollback_repair_revision,
+    set_auto_test_validation_enabled,
+)
+
+router = APIRouter(prefix="/api/admin/test-integrity", tags=["test-integrity"])
+
+
+def _safe_json(raw: Optional[str], default: Any = None) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _serialize_finding(f: TestIntegrityFinding, problem_map: Optional[Dict[int, Problem]] = None) -> Dict[str, Any]:
+    p = problem_map.get(f.problem_id) if problem_map else f.problem
+    return {
+        "id": f.id,
+        "job_id": f.job_id,
+        "problem_id": f.problem_id,
+        "problem_code": p.code if p else "",
+        "problem_title": p.title if p else "",
+        "test_case_id": f.test_case_id,
+        "test_order_index": f.test_order_index,
+        "status": f.status,
+        "issue_type": f.issue_type,
+        "original_input_preview": f.original_input_preview,
+        "original_expected_output": f.original_expected_output,
+        "proposed_expected_output": f.proposed_expected_output,
+        "confidence": f.confidence,
+        "evidence": _safe_json(f.evidence_json, {}),
+        "repair_state": f.repair_state,
+        "created_at": f.created_at.isoformat() if f.created_at else None,
+        "updated_at": f.updated_at.isoformat() if f.updated_at else None,
+    }
+
+
+def _serialize_job(j: TestValidationJob, problem_map: Optional[Dict[int, Problem]] = None) -> Dict[str, Any]:
+    p = problem_map.get(j.problem_id) if problem_map else j.problem
+    return {
+        "id": j.id,
+        "problem_id": j.problem_id,
+        "problem_code": p.code if p else "",
+        "trigger": j.trigger,
+        "status": j.status,
+        "version_hash": j.version_hash,
+        "auto_repair": bool(j.auto_repair),
+        "attempts": j.attempts,
+        "max_attempts": j.max_attempts,
+        "next_retry_at": j.next_retry_at.isoformat() if j.next_retry_at else None,
+        "summary": _safe_json(j.summary_json, None),
+        "error_message": j.error_message,
+        "started_at": j.started_at.isoformat() if j.started_at else None,
+        "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+        "created_at": j.created_at.isoformat() if j.created_at else None,
+    }
+
+
+def _serialize_revision(r: TestRepairRevision, db: Session) -> Dict[str, Any]:
+    applied_by_name = None
+    if r.applied_by:
+        u = db.get(User, r.applied_by)
+        applied_by_name = u.username if u else None
+    rolled_by_name = None
+    if r.rolled_back_by:
+        u = db.get(User, r.rolled_back_by)
+        rolled_by_name = u.username if u else None
+    return {
+        "id": r.id,
+        "problem_id": r.problem_id,
+        "test_case_id": r.test_case_id,
+        "finding_id": r.finding_id,
+        "action": r.action,
+        "original_expected_output": r.original_expected_output,
+        "new_expected_output": r.new_expected_output,
+        "applied_by": applied_by_name,
+        "applied_automatically": bool(r.applied_automatically),
+        "evidence": _safe_json(r.evidence_json, {}),
+        "rolled_back_at": r.rolled_back_at.isoformat() if r.rolled_back_at else None,
+        "rolled_back_by": rolled_by_name,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+@router.get("/settings")
+def get_auto_validation_settings(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    rec = get_auto_test_validation_record(db)
+    updated_by_username = None
+    if rec and rec.updated_by:
+        u = db.get(User, rec.updated_by)
+        updated_by_username = u.username if u else None
+    return {
+        "auto_test_validation": is_auto_test_validation_enabled(db),
+        "updated_at": rec.updated_at.isoformat() if rec and rec.updated_at else None,
+        "updated_by": updated_by_username,
+        "last_successful_audit": get_last_successful_audit(db),
+    }
+
+
+@router.put("/settings")
+def update_auto_validation_settings(
+    body: AutoValidationSettingUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    rec = set_auto_test_validation_enabled(db, body.auto_test_validation, updated_by=admin.id)
+    queued_now = 0
+    if body.auto_test_validation:
+        queued_now = queue_unverified_problems_incremental(db, limit=10, trigger="auto_queue")
+    return {
+        "auto_test_validation": body.auto_test_validation,
+        "queued_unverified_problems": queued_now,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+        "updated_by": admin.username,
+        "last_successful_audit": get_last_successful_audit(db),
+    }
+
+
+@router.get("/overview")
+def get_test_integrity_overview(
+    status_filter: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Comprehensive admin dashboard overview of test integrity across all problems."""
+    problems = list(db.scalars(select(Problem).order_by(Problem.id.asc())).all())
+    problem_map = {p.id: p for p in problems}
+
+    # Aggregate test counts per problem
+    tc_rows = db.execute(
+        select(
+            TestCase.problem_id,
+            TestCase.integrity_status,
+            TestCase.is_quarantined,
+            func.count(TestCase.id),
+        ).group_by(TestCase.problem_id, TestCase.integrity_status, TestCase.is_quarantined)
+    ).all()
+
+    prob_tc_stats: Dict[int, Dict[str, int]] = {}
+    total_tests = 0
+    verified_tests = 0
+    invalid_tests = 0
+    unverified_tests = 0
+    quarantined_tests = 0
+
+    for pid, st, quar, cnt in tc_rows:
+        c = int(cnt or 0)
+        total_tests += c
+        st_norm = (st or "UNVERIFIED").upper()
+        slot = prob_tc_stats.setdefault(pid, {"total": 0, "VERIFIED": 0, "INVALID": 0, "UNVERIFIED": 0, "quarantined": 0})
+        slot["total"] += c
+        if quar:
+            slot["quarantined"] += c
+            quarantined_tests += c
+        if st_norm == "VERIFIED":
+            slot["VERIFIED"] += c
+            verified_tests += c
+        elif st_norm == "INVALID":
+            slot["INVALID"] += c
+            invalid_tests += c
+        else:
+            slot["UNVERIFIED"] += c
+            unverified_tests += c
+
+    prob_counts = {"VERIFIED": 0, "INVALID": 0, "UNVERIFIED": 0}
+    for p in problems:
+        st = (getattr(p, "integrity_status", None) or "UNVERIFIED").upper()
+        prob_counts[st if st in prob_counts else "UNVERIFIED"] += 1
+
+    pending_jobs_count = int(
+        db.scalar(
+            select(func.count(TestValidationJob.id)).where(
+                TestValidationJob.status.in_(["pending", "running", "retry_wait"])
+            )
+        )
+        or 0
+    )
+
+    # Discrepancies (latest active or recently applied/staged findings with issues)
+    findings = list(
+        db.scalars(
+            select(TestIntegrityFinding)
+            .where(TestIntegrityFinding.issue_type != "ok")
+            .order_by(TestIntegrityFinding.updated_at.desc(), TestIntegrityFinding.id.desc())
+            .limit(200)
+        ).all()
+    )
+
+    open_discrepancies_by_prob: Dict[int, int] = {}
+    proposed_repairs_by_prob: Dict[int, int] = {}
+    for f in findings:
+        if f.repair_state in ("none", "proposed", "staged_contest", "quarantined"):
+            open_discrepancies_by_prob[f.problem_id] = open_discrepancies_by_prob.get(f.problem_id, 0) + 1
+        if f.repair_state in ("proposed", "staged_contest") and f.proposed_expected_output is not None:
+            proposed_repairs_by_prob[f.problem_id] = proposed_repairs_by_prob.get(f.problem_id, 0) + 1
+
+    # Submission counts per problem
+    sub_counts = dict(
+        db.execute(select(Submission.problem_id, func.count(Submission.id)).group_by(Submission.problem_id)).all()
+    )
+
+    recent_jobs = list(
+        db.scalars(select(TestValidationJob).order_by(TestValidationJob.created_at.desc()).limit(30)).all()
+    )
+
+    problem_rows = []
+    for p in problems:
+        st = (getattr(p, "integrity_status", None) or "UNVERIFIED").upper()
+        if status_filter and status_filter.upper() != "ALL" and st != status_filter.upper():
+            continue
+        ts = prob_tc_stats.get(p.id, {"total": 0, "VERIFIED": 0, "INVALID": 0, "UNVERIFIED": 0, "quarantined": 0})
+        contests = get_affected_contests(db, p.id)
+        problem_rows.append({
+            "id": p.id,
+            "code": p.code,
+            "title": p.title,
+            "integrity_status": st,
+            "total_tests": ts["total"],
+            "verified_tests": ts["VERIFIED"],
+            "invalid_tests": ts["INVALID"],
+            "unverified_tests": ts["UNVERIFIED"],
+            "quarantined_tests": ts["quarantined"],
+            "open_discrepancies": open_discrepancies_by_prob.get(p.id, 0),
+            "proposed_repairs": proposed_repairs_by_prob.get(p.id, 0),
+            "has_reference": bool(getattr(p, "reference_solution_code", None)),
+            "has_brute": bool(getattr(p, "brute_solution_code", None)),
+            "has_validator": bool(getattr(p, "validator_code", None)),
+            "checker_type": getattr(p, "checker_type", "exact") or "exact",
+            "affected_submissions": int(sub_counts.get(p.id, 0)),
+            "affected_contests": contests,
+            "last_validated_at": p.last_validated_at.isoformat() if getattr(p, "last_validated_at", None) else None,
+        })
+
+    return {
+        "auto_test_validation": is_auto_test_validation_enabled(db),
+        "last_successful_audit": get_last_successful_audit(db),
+        "totals": {
+            "total_problems": len(problems),
+            "verified_problems": prob_counts["VERIFIED"],
+            "invalid_problems": prob_counts["INVALID"],
+            "unverified_problems": prob_counts["UNVERIFIED"],
+            "total_tests": total_tests,
+            "verified_tests": verified_tests,
+            "invalid_tests": invalid_tests,
+            "unverified_tests": unverified_tests,
+            "quarantined_tests": quarantined_tests,
+            "pending_jobs": pending_jobs_count,
+            "open_discrepancies": sum(open_discrepancies_by_prob.values()),
+        },
+        "problems": problem_rows,
+        "discrepancies": [_serialize_finding(f, problem_map) for f in findings],
+        "recent_jobs": [_serialize_job(j, problem_map) for j in recent_jobs],
+    }
+
+
+@router.get("/problems/{pid}")
+def get_problem_integrity_detail(
+    pid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    tcs = list(
+        db.scalars(
+            select(TestCase)
+            .where(TestCase.problem_id == p.id)
+            .order_by(TestCase.order_index.asc(), TestCase.id.asc())
+        ).all()
+    )
+    findings = list(
+        db.scalars(
+            select(TestIntegrityFinding)
+            .where(TestIntegrityFinding.problem_id == p.id)
+            .order_by(TestIntegrityFinding.id.desc())
+            .limit(200)
+        ).all()
+    )
+    revisions = list(
+        db.scalars(
+            select(TestRepairRevision)
+            .where(TestRepairRevision.problem_id == p.id)
+            .order_by(TestRepairRevision.id.desc())
+            .limit(100)
+        ).all()
+    )
+    jobs = list(
+        db.scalars(
+            select(TestValidationJob)
+            .where(TestValidationJob.problem_id == p.id)
+            .order_by(TestValidationJob.id.desc())
+            .limit(30)
+        ).all()
+    )
+    rejudge_logs = list(
+        db.scalars(
+            select(SubmissionRejudgeLog)
+            .where(SubmissionRejudgeLog.problem_id == p.id)
+            .order_by(SubmissionRejudgeLog.id.desc())
+            .limit(50)
+        ).all()
+    )
+
+    return {
+        "problem": {
+            "id": p.id,
+            "code": p.code,
+            "title": p.title,
+            "integrity_status": getattr(p, "integrity_status", "UNVERIFIED") or "UNVERIFIED",
+            "integrity_hash": getattr(p, "integrity_hash", None),
+            "current_hash": compute_problem_integrity_hash(p, tcs),
+            "last_validated_at": p.last_validated_at.isoformat() if getattr(p, "last_validated_at", None) else None,
+            "reference_solution_code": getattr(p, "reference_solution_code", None) or "",
+            "reference_solution_lang": getattr(p, "reference_solution_lang", None) or "python3",
+            "brute_solution_code": getattr(p, "brute_solution_code", None) or "",
+            "brute_solution_lang": getattr(p, "brute_solution_lang", None) or "python3",
+            "validator_code": getattr(p, "validator_code", None) or "",
+            "constraints_json": getattr(p, "constraints_json", None) or "",
+            "checker_type": getattr(p, "checker_type", None) or "exact",
+            "checker_code": getattr(p, "checker_code", None) or "",
+            "checker_tolerance": getattr(p, "checker_tolerance", None),
+        },
+        "affected_submissions": count_affected_submissions(db, p.id),
+        "affected_contests": get_affected_contests(db, p.id),
+        "tests": [
+            {
+                "id": tc.id,
+                "order_index": tc.order_index,
+                "is_sample": tc.is_sample,
+                "subtask": tc.subtask,
+                "integrity_status": getattr(tc, "integrity_status", "UNVERIFIED") or "UNVERIFIED",
+                "is_quarantined": bool(getattr(tc, "is_quarantined", False)),
+                "validation_detail": getattr(tc, "validation_detail", None),
+                "last_validated_at": tc.last_validated_at.isoformat() if getattr(tc, "last_validated_at", None) else None,
+            }
+            for tc in tcs
+        ],
+        "findings": [_serialize_finding(f, {p.id: p}) for f in findings],
+        "revisions": [_serialize_revision(r, db) for r in revisions],
+        "jobs": [_serialize_job(j, {p.id: p}) for j in jobs],
+        "rejudge_logs": [
+            {
+                "id": lg.id,
+                "submission_id": lg.submission_id,
+                "reason": lg.reason,
+                "old_verdict": lg.old_verdict,
+                "new_verdict": lg.new_verdict,
+                "old_score": lg.old_score,
+                "new_score": lg.new_score,
+                "old_passed_tests": lg.old_passed_tests,
+                "new_passed_tests": lg.new_passed_tests,
+                "created_at": lg.created_at.isoformat() if lg.created_at else None,
+            }
+            for lg in rejudge_logs
+        ],
+    }
+
+
+@router.put("/problems/{pid}/config")
+def update_problem_integrity_config(
+    pid: int,
+    body: ProblemIntegrityConfigUpdate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    data = body.model_dump(exclude_unset=True)
+    for k, v in data.items():
+        setattr(p, k, v)
+    p.integrity_status = "UNVERIFIED"
+    db.commit()
+    db.refresh(p)
+
+    job = maybe_enqueue_on_mutation(db, p.id, trigger="problem_changed", requested_by=admin.id)
+    return {
+        "ok": True,
+        "problem_id": p.id,
+        "queued_job_id": job.id if job else None,
+    }
+
+
+@router.post("/problems/{pid}/validate")
+def trigger_problem_validation(
+    pid: int,
+    body: Optional[ValidateProblemRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or ValidateProblemRequest()
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    job = enqueue_validation_job(
+        db,
+        p.id,
+        trigger="manual",
+        auto_repair=req.auto_repair,
+        requested_by=admin.id,
+        force=req.force or True,
+    )
+    if not job:
+        return {"status": "already_verified", "problem_id": p.id}
+
+    if req.synchronous:
+        result = process_single_validation_job(db, job.id)
+        db.refresh(job)
+        return {
+            "status": job.status,
+            "job": _serialize_job(job, {p.id: p}),
+            "result": result,
+        }
+
+    return {"status": "queued", "job": _serialize_job(job, {p.id: p})}
+
+
+@router.post("/validate-all")
+def trigger_validate_all_problems(
+    force: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    problems = list(db.scalars(select(Problem).order_by(Problem.id.asc())).all())
+    queued_ids = []
+    for p in problems:
+        job = enqueue_validation_job(
+            db,
+            p.id,
+            trigger="manual_audit_all",
+            auto_repair=False,
+            requested_by=admin.id,
+            force=force,
+        )
+        if job:
+            queued_ids.append(job.id)
+    return {"status": "queued", "queued_jobs": len(queued_ids), "job_ids": queued_ids}
+
+
+@router.get("/problems/{pid}/preview-repairs")
+def preview_problem_repairs(
+    pid: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+
+    findings = list(
+        db.scalars(
+            select(TestIntegrityFinding)
+            .where(
+                TestIntegrityFinding.problem_id == p.id,
+                TestIntegrityFinding.repair_state.in_(["proposed", "staged_contest"]),
+            )
+            .order_by(TestIntegrityFinding.test_order_index.asc(), TestIntegrityFinding.id.asc())
+        ).all()
+    )
+    contests = get_affected_contests(db, p.id)
+    return {
+        "problem_id": p.id,
+        "problem_code": p.code,
+        "problem_title": p.title,
+        "requires_contest_approval": any(c["requires_approval"] for c in contests),
+        "affected_contests": contests,
+        "affected_submissions": count_affected_submissions(db, p.id),
+        "proposed_repairs": [_serialize_finding(f, {p.id: p}) for f in findings],
+    }
+
+
+@router.post("/problems/{pid}/apply-repairs")
+def apply_problem_repairs(
+    pid: int,
+    body: Optional[ApplyRepairsRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or ApplyRepairsRequest()
+    try:
+        return apply_verified_repairs(
+            db,
+            pid,
+            finding_ids=req.finding_ids,
+            approve_contest_changes=req.approve_contest_changes,
+            admin_id=admin.id,
+            rejudge_affected=req.rejudge_affected,
+        )
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/problems/{pid}/rollback")
+def rollback_problem_repair(
+    pid: int,
+    body: Optional[RollbackRepairRequest] = None,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    req = body or RollbackRepairRequest()
+    try:
+        return rollback_repair_revision(
+            db,
+            pid,
+            revision_id=req.revision_id,
+            admin_id=admin.id,
+            rejudge_affected=req.rejudge_affected,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/problems/{pid}/rejudge")
+def rejudge_problem_affected_submissions(
+    pid: int,
+    synchronous: bool = Query(default=False),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    p = db.get(Problem, pid)
+    if not p:
+        raise HTTPException(404, "Problem not found")
+    return queue_targeted_rejudge_for_problem(
+        db,
+        p.id,
+        reason="admin_integrity_rejudge",
+        rejudged_by=admin.id,
+        synchronous=synchronous,
+    )

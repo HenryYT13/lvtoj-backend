@@ -23,7 +23,8 @@ from ..export_service import build_problems_docx, build_themis_zip
 from ..math_utils import normalize_math_markdown
 from ..pdf2md_service import convert_pdf_to_markdown_files, translate_problem_to_english
 from ..subtask_service import compute_subtask_assignments, get_problem_subtasks, parse_subtasks_from_statement
-from ..testgen_service import generate_tests_with_groq
+from ..test_integrity_service import maybe_enqueue_on_mutation
+from ..testgen_service import generate_tests_with_groq, generate_verified_tests_with_ai
 from ..schemas import (
     BulkProblemCreateRequest,
     DirectoryImportRequest,
@@ -363,16 +364,17 @@ def judge_tests(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """All test cases needed by the in-browser judge for a full submission (logged-in users only)."""
+    """All active (non-quarantined) test cases needed by the in-browser judge for a full submission."""
     require_not_temp_locked(user)
     p = _get(db, pid)
     _check_access(db, p, user, contest_id)
-    return p.test_cases
+    active = [tc for tc in (p.test_cases or []) if not getattr(tc, "is_quarantined", False)]
+    return active or list(p.test_cases or [])
 
 
 # ---------- admin ----------
 @router.post("", response_model=ProblemOut, status_code=201)
-def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def create_problem(body: ProblemCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     data = body.model_dump(exclude={"test_cases"})
     data["io_filename"] = _norm_io(data.get("io_filename"))
     if data.get("statement_md") and (not data.get("statement_md_en") or not data.get("title_en")):
@@ -399,6 +401,8 @@ def create_problem(body: ProblemCreate, db: Session = Depends(get_db), _: User =
     db.add(p)
     db.commit()
     db.refresh(p)
+    if tcs:
+        maybe_enqueue_on_mutation(db, p.id, trigger="test_created", requested_by=admin.id)
     return _to_out(p)
 
 
@@ -432,8 +436,16 @@ def update_problem(pid: str, body: ProblemUpdate, db: Session = Depends(get_db),
             if tc.id in sub_map:
                 tc.subtask = int(sub_map[tc.id]) if sub_map[tc.id] is not None else None
 
+    integrity_changed = any(
+        k in data for k in ("statement_md", "subtask_config", "sample_input", "sample_output", "io_filename")
+    )
+    if integrity_changed or isinstance(tc_subtasks, list):
+        p.integrity_status = "UNVERIFIED"
+
     db.commit()
     db.refresh(p)
+    if integrity_changed or isinstance(tc_subtasks, list):
+        maybe_enqueue_on_mutation(db, p.id, trigger="problem_changed", requested_by=admin.id)
     return _to_out(p)
 
 
@@ -501,43 +513,52 @@ def list_tests(pid: str, db: Session = Depends(get_db), _: User = Depends(requir
 
 
 @router.put("/{pid}/tests", response_model=List[TestCaseOut])
-def replace_tests(pid: str, body: List[TestCaseCreate], db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def replace_tests(pid: str, body: List[TestCaseCreate], db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     p = _get(db, pid)
     p.test_cases = [TestCase(**tc.model_dump()) for tc in body]
+    p.integrity_status = "UNVERIFIED"
     db.commit()
     db.refresh(p)
+    maybe_enqueue_on_mutation(db, p.id, trigger="test_modified", requested_by=admin.id)
     return p.test_cases
 
 
 @router.post("/{pid}/tests", response_model=TestCaseOut, status_code=201)
-def add_test(pid: str, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def add_test(pid: str, body: TestCaseCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     p = _get(db, pid)
     tc = TestCase(problem_id=p.id, **body.model_dump())
+    p.integrity_status = "UNVERIFIED"
     db.add(tc)
     db.commit()
+    maybe_enqueue_on_mutation(db, p.id, trigger="test_created", requested_by=admin.id)
     return tc
 
 
 @router.put("/{pid}/tests/{tid}", response_model=TestCaseOut)
-def update_test(pid: str, tid: int, body: TestCaseCreate, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def update_test(pid: str, tid: int, body: TestCaseCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     p = _get(db, pid)
     tc = db.get(TestCase, tid)
     if not tc or tc.problem_id != p.id:
         raise HTTPException(404, "Test case not found")
     for k, v in body.model_dump().items():
         setattr(tc, k, v)
+    tc.integrity_status = "UNVERIFIED"
+    p.integrity_status = "UNVERIFIED"
     db.commit()
+    maybe_enqueue_on_mutation(db, p.id, trigger="test_modified", requested_by=admin.id)
     return tc
 
 
 @router.delete("/{pid}/tests/{tid}", status_code=204)
-def delete_test(pid: str, tid: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def delete_test(pid: str, tid: int, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     p = _get(db, pid)
     tc = db.get(TestCase, tid)
     if not tc or tc.problem_id != p.id:
         raise HTTPException(404, "Test case not found")
     db.delete(tc)
+    p.integrity_status = "UNVERIFIED"
     db.commit()
+    maybe_enqueue_on_mutation(db, p.id, trigger="test_modified", requested_by=admin.id)
     return Response(status_code=204)
 
 
@@ -692,17 +713,19 @@ def ai_partition_all_subtasks(
 @router.post("/generate-tests", response_model=GenerateTestsResponse)
 async def generate_tests_for_problem(
     req: GenerateTestsRequest,
+    db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
-    """Generate competitive programming test cases using Groq AI based on the problem statement."""
+    """Generate and deterministically sandbox-verify test cases from a problem statement."""
     try:
-        tests = generate_tests_with_groq(
+        result = generate_verified_tests_with_ai(
             statement_md=req.statement_md,
             count=req.count,
             custom_prompt=req.custom_prompt,
             api_key=req.api_key or None,
+            db=db,
         )
-        final_tests = tests
+        final_tests = result.get("tests") or []
         subtasks = parse_subtasks_from_statement(req.statement_md)
         if subtasks and final_tests:
             assigns = compute_subtask_assignments(len(final_tests), subtasks)
@@ -713,6 +736,15 @@ async def generate_tests_for_problem(
             "count": len(final_tests),
             "tests": final_tests,
             "subtasks": subtasks,
+            "verification_status": result.get("verification_status", "UNVERIFIED"),
+            "requires_admin_review": bool(result.get("requires_admin_review", True)),
+            "rejected_count": int(result.get("rejected_count", 0)),
+            "brute_verified": bool(result.get("brute_verified", False)),
+            "reference_solution_code": result.get("reference_solution_code"),
+            "brute_solution_code": result.get("brute_solution_code"),
+            "validator_code": result.get("validator_code"),
+            "constraints_json": result.get("constraints_json"),
+            "verification_notes": result.get("verification_notes") or [],
         }
     except ValueError as e:
         raise HTTPException(400, str(e))

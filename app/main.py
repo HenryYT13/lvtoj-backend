@@ -7,7 +7,8 @@ from sqlalchemy import text
 from .config import CORS_ORIGINS
 from .database import Base, SessionLocal, engine
 from .pb_sync import attach_pb_listeners, sync_from_pocketbase
-from .routers import auth, backup, comments, contests, discord, exams, leaderboard, notifications, playground, problems, settings, submissions, users
+from .routers import auth, backup, comments, contests, discord, exams, leaderboard, notifications, playground, problems, settings, submissions, test_integrity, users
+from .test_integrity_worker import start_integrity_worker
 
 # Create new tables
 Base.metadata.create_all(bind=engine)
@@ -35,6 +36,30 @@ with engine.connect() as conn:
             conn.execute(text("ALTER TABLE problems ADD COLUMN editorial_md TEXT"))
         if "ai_hint_enabled" not in cols:
             conn.execute(text("ALTER TABLE problems ADD COLUMN ai_hint_enabled BOOLEAN DEFAULT 0"))
+        if "reference_solution_code" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN reference_solution_code TEXT"))
+        if "reference_solution_lang" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN reference_solution_lang VARCHAR(16) DEFAULT 'python3'"))
+        if "brute_solution_code" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN brute_solution_code TEXT"))
+        if "brute_solution_lang" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN brute_solution_lang VARCHAR(16) DEFAULT 'python3'"))
+        if "validator_code" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN validator_code TEXT"))
+        if "constraints_json" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN constraints_json TEXT"))
+        if "checker_type" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN checker_type VARCHAR(24) DEFAULT 'exact'"))
+        if "checker_code" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN checker_code TEXT"))
+        if "checker_tolerance" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN checker_tolerance FLOAT"))
+        if "integrity_status" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN integrity_status VARCHAR(16) DEFAULT 'UNVERIFIED'"))
+        if "integrity_hash" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN integrity_hash VARCHAR(64)"))
+        if "last_validated_at" not in cols:
+            conn.execute(text("ALTER TABLE problems ADD COLUMN last_validated_at DATETIME"))
         # Allow duplicate problem codes distinguished by id
         idxs = conn.execute(text("PRAGMA index_list(problems)")).fetchall()
         for idx_row in idxs:
@@ -76,6 +101,16 @@ with engine.connect() as conn:
         cols = [row[1] for row in conn.execute(text("PRAGMA table_info(test_cases)")).fetchall()]
         if "subtask" not in cols:
             conn.execute(text("ALTER TABLE test_cases ADD COLUMN subtask INTEGER"))
+        if "integrity_status" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN integrity_status VARCHAR(16) DEFAULT 'UNVERIFIED'"))
+        if "is_quarantined" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN is_quarantined BOOLEAN DEFAULT 0"))
+        if "content_hash" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN content_hash VARCHAR(64)"))
+        if "last_validated_at" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN last_validated_at DATETIME"))
+        if "validation_detail" not in cols:
+            conn.execute(text("ALTER TABLE test_cases ADD COLUMN validation_detail TEXT"))
         conn.commit()
     except Exception as e:
         print(f"[migration warning] test_cases: {e}")
@@ -271,8 +306,10 @@ async def add_no_cache_headers(request, call_next):
             response.headers["Vary"] = f"{vary}, Authorization".strip(", ")
     return response
 
-for r in (auth, backup, problems, contests, exams, submissions, leaderboard, users, comments, playground, discord, notifications, settings):
+for r in (auth, backup, problems, contests, exams, submissions, leaderboard, users, comments, playground, discord, notifications, settings, test_integrity):
     app.include_router(r.router)
+
+start_integrity_worker()
 
 
 @app.get("/api/health")

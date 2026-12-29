@@ -587,12 +587,23 @@ class GeneratedTestCase(BaseModel):
     is_sample: bool = False
     note: Optional[str] = None
     subtask: Optional[int] = None
+    integrity_status: str = "UNVERIFIED"
+    validation_detail: Optional[str] = None
 
 
 class GenerateTestsResponse(BaseModel):
     count: int
     tests: List[GeneratedTestCase]
     subtasks: List[dict] = []
+    verification_status: str = "UNVERIFIED"
+    requires_admin_review: bool = True
+    rejected_count: int = 0
+    brute_verified: bool = False
+    reference_solution_code: Optional[str] = None
+    brute_solution_code: Optional[str] = None
+    validator_code: Optional[str] = None
+    constraints_json: Optional[str] = None
+    verification_notes: List[str] = []
 
 
 # ==========================================
@@ -796,6 +807,39 @@ class JudgeSettingsUpdate(BaseModel):
 
 class AiSettingsUpdate(BaseModel):
     priority: Literal["groq_first", "deepseek_first", "groq_only", "deepseek_only"]
+
+
+class AutoValidationSettingUpdate(BaseModel):
+    auto_test_validation: bool
+
+
+class ProblemIntegrityConfigUpdate(BaseModel):
+    reference_solution_code: Optional[str] = None
+    reference_solution_lang: Optional[Language] = None
+    brute_solution_code: Optional[str] = None
+    brute_solution_lang: Optional[Language] = None
+    validator_code: Optional[str] = None
+    constraints_json: Optional[str] = None
+    checker_type: Optional[Literal["exact", "float", "special"]] = None
+    checker_code: Optional[str] = None
+    checker_tolerance: Optional[float] = Field(default=None, gt=0.0, le=1.0)
+
+
+class ValidateProblemRequest(BaseModel):
+    auto_repair: bool = False
+    force: bool = False
+    synchronous: bool = False
+
+
+class ApplyRepairsRequest(BaseModel):
+    finding_ids: Optional[List[int]] = None
+    approve_contest_changes: bool = False
+    rejudge_affected: bool = True
+
+
+class RollbackRepairRequest(BaseModel):
+    revision_id: Optional[int] = None
+    rejudge_affected: bool = True
 
 
 

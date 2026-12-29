@@ -91,6 +91,19 @@ class Problem(Base):
     editorial_md: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
     ai_hint_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     publish_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    # Test integrity & verification metadata (admin-only fields never exposed in public ProblemOut)
+    reference_solution_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    reference_solution_lang: Mapped[Optional[str]] = mapped_column(String(16), nullable=True, default="python3")
+    brute_solution_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    brute_solution_lang: Mapped[Optional[str]] = mapped_column(String(16), nullable=True, default="python3")
+    validator_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    constraints_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    checker_type: Mapped[str] = mapped_column(String(24), default="exact")  # exact | float | special
+    checker_code: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    checker_tolerance: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    integrity_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | INVALID | UNVERIFIED
+    integrity_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    last_validated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     test_cases: Mapped[List["TestCase"]] = relationship(
@@ -110,6 +123,11 @@ class TestCase(Base):
     is_sample: Mapped[bool] = mapped_column(Boolean, default=False)
     order_index: Mapped[int] = mapped_column(Integer, default=0)
     subtask: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
+    integrity_status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | INVALID | UNVERIFIED
+    is_quarantined: Mapped[bool] = mapped_column(Boolean, default=False)
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, default=None)
+    last_validated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    validation_detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
 
     problem: Mapped[Problem] = relationship(back_populates="test_cases")
 
@@ -449,6 +467,97 @@ class TranslationCache(Base):
     statement_md_en: Mapped[str] = mapped_column(Text, default="")
     provider: Mapped[str] = mapped_column(String(32), default="groq")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+
+# ==========================================
+# TEST INTEGRITY & AUTOMATED VALIDATION
+# ==========================================
+class TestValidationJob(Base):
+    __tablename__ = "test_validation_jobs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="manual")
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending | running | completed | failed | retry_wait | cancelled
+    version_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    auto_repair: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5)
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None, index=True)
+    requested_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problem: Mapped[Problem] = relationship()
+    requester: Mapped[Optional[User]] = relationship()
+
+
+class TestIntegrityFinding(Base):
+    __tablename__ = "test_integrity_findings"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[Optional[int]] = mapped_column(ForeignKey("test_validation_jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    test_case_id: Mapped[Optional[int]] = mapped_column(ForeignKey("test_cases.id", ondelete="CASCADE"), nullable=True, index=True)
+    test_order_index: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="UNVERIFIED", index=True)  # VERIFIED | INVALID | UNVERIFIED
+    issue_type: Mapped[str] = mapped_column(String(32), default="ok", index=True)
+    original_input_preview: Mapped[str] = mapped_column(Text, default="")
+    original_expected_output: Mapped[str] = mapped_column(Text, default="")
+    proposed_expected_output: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    evidence_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    repair_state: Mapped[str] = mapped_column(String(24), default="none", index=True)  # none | proposed | staged_contest | applied | quarantined | rolled_back | dismissed
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    problem: Mapped[Problem] = relationship()
+    test_case: Mapped[Optional[TestCase]] = relationship()
+
+
+class TestRepairRevision(Base):
+    __tablename__ = "test_repair_revisions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    test_case_id: Mapped[Optional[int]] = mapped_column(ForeignKey("test_cases.id", ondelete="SET NULL"), nullable=True, index=True)
+    finding_id: Mapped[Optional[int]] = mapped_column(ForeignKey("test_integrity_findings.id", ondelete="SET NULL"), nullable=True)
+    action: Mapped[str] = mapped_column(String(24), default="repair_output")  # repair_output | quarantine_input | rollback
+    original_input_data: Mapped[str] = mapped_column(Text, default="")
+    original_expected_output: Mapped[str] = mapped_column(Text, default="")
+    new_expected_output: Mapped[str] = mapped_column(Text, default="")
+    original_is_quarantined: Mapped[bool] = mapped_column(Boolean, default=False)
+    applied_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    applied_automatically: Mapped[bool] = mapped_column(Boolean, default=False)
+    evidence_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True, default=None)
+    rolled_back_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
+    rolled_back_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    problem: Mapped[Problem] = relationship()
+
+
+class SubmissionRejudgeLog(Base):
+    __tablename__ = "submission_rejudge_logs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    submission_id: Mapped[int] = mapped_column(ForeignKey("submissions.id", ondelete="CASCADE"), index=True)
+    problem_id: Mapped[int] = mapped_column(ForeignKey("problems.id", ondelete="CASCADE"), index=True)
+    repair_revision_id: Mapped[Optional[int]] = mapped_column(ForeignKey("test_repair_revisions.id", ondelete="SET NULL"), nullable=True)
+    reason: Mapped[str] = mapped_column(String(64), default="test_repair")
+    old_verdict: Mapped[str] = mapped_column(String(8), default="")
+    new_verdict: Mapped[str] = mapped_column(String(8), default="")
+    old_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    new_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True, default=None)
+    old_passed_tests: Mapped[int] = mapped_column(Integer, default=0)
+    new_passed_tests: Mapped[int] = mapped_column(Integer, default=0)
+    old_total_tests: Mapped[int] = mapped_column(Integer, default=0)
+    new_total_tests: Mapped[int] = mapped_column(Integer, default=0)
+    rejudged_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    submission: Mapped[Submission] = relationship()
+    problem: Mapped[Problem] = relationship()
 
 
 

@@ -19,6 +19,26 @@ _rr_lock = threading.Lock()
 _rr_index = 0
 _unhealthy_until: Dict[str, float] = {}
 _UNHEALTHY_COOLDOWN_SEC = 30.0
+_contestant_lock = threading.Lock()
+_active_contestant_jobs = 0
+
+
+def begin_contestant_judge() -> None:
+    """Track an active contestant submission/sample run so background tasks yield priority."""
+    global _active_contestant_jobs
+    with _contestant_lock:
+        _active_contestant_jobs += 1
+
+
+def end_contestant_judge() -> None:
+    global _active_contestant_jobs
+    with _contestant_lock:
+        _active_contestant_jobs = max(0, _active_contestant_jobs - 1)
+
+
+def active_contestant_jobs() -> int:
+    with _contestant_lock:
+        return _active_contestant_jobs
 
 
 def _parse_nodes_spec(raw: str, default_token: str) -> List[Dict[str, str]]:

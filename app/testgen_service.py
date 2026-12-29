@@ -1,17 +1,53 @@
-"""Engine to automatically generate competitive programming test cases using Groq AI."""
+"""Verified Test Case Generation Pipeline for LVT Judge.
+
+Pipeline architecture:
+  Problem statement -> Constraints extraction -> Input generation ->
+  Input validation -> Reference execution -> Independent verification -> Test publication.
+
+Mandatory invariants:
+- Never trust AI-generated expected outputs directly.
+- Never execute untrusted AI code directly on the backend host (always uses the
+  existing sandboxed Docker Judge or VPS Judge worker).
+- Validate generated inputs against extracted constraints/validator; reject invalid
+  or duplicate inputs instead of silently padding duplicates.
+- Cross-check the reference solution against an independent brute-force solution
+  on small/boundary inputs whenever feasible.
+- If verification is inconclusive or the judge is offline, mark tests UNVERIFIED
+  and require explicit admin review (never fabricate outputs or silently publish as verified).
+- Provider-independent: respects Admin AI Provider Priority (Groq / DeepSeek fallback).
+"""
 
 import json
 import os
 import re
-import subprocess
-import sys
 import threading
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy.orm import Session
+
+from .ai_provider import get_provider_order
+from .config import (
+    DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
+    DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
+    DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
+    GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
+    GROQ_MODEL as _DEFAULT_GROQ_MODEL,
+)
+from .pdf2md_service import strip_student_pii, validate_no_remaining_pii
+from .test_integrity_service import (
+    JudgeOfflineError,
+    check_constraints_json,
+    compare_outputs_exact,
+    normalize_text,
+    run_batch_in_sandbox,
+    validate_input_with_code,
+)
 
 _groq_key_idx = 0
 _key_lock = threading.Lock()
+
 
 def _get_rotated_keys(keys: List[str]) -> List[str]:
     global _groq_key_idx
@@ -22,102 +58,9 @@ def _get_rotated_keys(keys: List[str]) -> List[str]:
         _groq_key_idx += 1
     return keys[start_idx:] + keys[:start_idx]
 
-try:
-    from .config import (
-        GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
-        GROQ_MODEL as _DEFAULT_GROQ_MODEL,
-        DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
-        DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
-        DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
-    )
-except ImportError:
-    try:
-        from app.config import (
-            GROQ_API_KEY as _DEFAULT_GROQ_API_KEY,
-            GROQ_MODEL as _DEFAULT_GROQ_MODEL,
-            DEEPSEEK_API_KEY as _DEFAULT_DEEPSEEK_API_KEY,
-            DEEPSEEK_BASE_URL as _DEFAULT_DEEPSEEK_BASE_URL,
-            DEEPSEEK_MODEL as _DEFAULT_DEEPSEEK_MODEL,
-        )
-    except ImportError:
-        _DEFAULT_GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-        _DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-        _DEFAULT_DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-        _DEFAULT_DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://1gw.gwai.cloud/v1")
-        _DEFAULT_DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4.1-flash")
 
-try:
-    from .pdf2md_service import strip_student_pii, validate_no_remaining_pii
-except ImportError:
-    try:
-        from app.pdf2md_service import strip_student_pii, validate_no_remaining_pii
-    except ImportError:
-        def strip_student_pii(text: str) -> str:
-            return text
-        def validate_no_remaining_pii(text: str) -> None:
-            return None
-
-
-def _run_python_oracle(solution_py: str, tests: List[Dict]) -> List[Dict]:
-    """Execute the generated Python solution on all test inputs to verify and correct expected_output.
-    Eliminates LLM mental-math hallucinations and guarantees 100% mathematical accuracy on all test cases.
-    """
-    if not solution_py or not solution_py.strip() or not tests:
-        return tests
-
-    clean_code = solution_py.strip()
-    # Remove markdown codeblock fences if present
-    if clean_code.startswith("```"):
-        lines = clean_code.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].startswith("```"):
-            lines = lines[:-1]
-        clean_code = "\n".join(lines).strip()
-
-    try:
-        compile(clean_code, "<solution>", "exec")
-    except Exception as ce:
-        print(f"Warning: solution_py syntax error ({ce}), skipping Python oracle verification.")
-        return tests
-
-    corrected_tests = []
-    oracle_match = 0
-    oracle_updated = 0
-    for t in tests:
-        inp = str(t.get("input_data", ""))
-        ai_out = str(t.get("expected_output", "")).strip()
-        try:
-            p = subprocess.run(
-                [sys.executable, "-c", clean_code],
-                input=inp,
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-            )
-            if p.returncode == 0:
-                py_out = p.stdout.strip()
-                if py_out:
-                    corrected_tests.append({
-                        **t,
-                        "expected_output": py_out,
-                    })
-                    if py_out == ai_out:
-                        oracle_match += 1
-                    else:
-                        oracle_updated += 1
-                    continue
-        except Exception:
-            pass
-        corrected_tests.append(t)
-
-    print(f"✓ Python Solution Oracle: {len(corrected_tests)}/{len(tests)} tests (AI khớp {oracle_match}, Oracle sửa đúng {oracle_updated})!")
-    return corrected_tests
-
-
-def _parse_tests_from_text(raw_text: str) -> List[Dict]:
-    """Parse list of test case dicts from model response, using JSON parse and regex fallback."""
-    cleaned = raw_text.strip()
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    cleaned = (raw_text or "").strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         if lines and lines[0].startswith("```"):
@@ -130,75 +73,320 @@ def _parse_tests_from_text(raw_text: str) -> List[Dict]:
     end = cleaned.rfind("}")
     candidate_json = cleaned[start : end + 1] if (start != -1 and end != -1 and end > start) else cleaned
 
-    result = None
-    for cand in [
+    for cand in (
         candidate_json,
         cleaned,
-        re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}))", r"\\\\", candidate_json),
-        re.sub(r"\\(?![/\"\\])", r"\\\\", candidate_json),
-    ]:
+        re.sub(r"\\(?=[a-zA-Z])(?!(?:u[0-9a-fA-F]{4}|n|r|t))", r"\\\\", candidate_json),
+    ):
         try:
-            result = json.loads(cand, strict=False)
-            if result:
-                break
+            parsed = json.loads(cand, strict=False)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"tests": parsed}
         except Exception:
-            pass
+            continue
+    return None
 
-    raw_tests = []
-    solution_py = ""
-    if isinstance(result, dict):
-        raw_tests = result.get("tests", [])
-        solution_py = str(result.get("solution_py", "") or "").strip()
-    elif isinstance(result, list):
-        raw_tests = result
 
-    # Fallback regex extractor if direct JSON parse didn't get tests
-    if not raw_tests:
-        obj_pattern = re.compile(
-            r"\{\s*(?:\"test_number\"\s*:\s*\d+\s*,\s*)?\"input_data\"\s*:\s*(\"(?:\\.|[^\"])*\")\s*,\s*\"expected_output\"\s*:\s*(\"(?:\\.|[^\"])*\")(?:[^{}]*?\"is_sample\"\s*:\s*(true|false))?(?:[^{}]*?\"note\"\s*:\s*(\"(?:\\.|[^\"])*\"))?\s*\}",
-            re.DOTALL,
-        )
-        for m in obj_pattern.finditer(cleaned):
+def _parse_bundle_from_text(raw_text: str) -> Dict[str, Any]:
+    """Parse AI-generated test bundle (constraints, validator, reference, brute, inputs).
+
+    AI-supplied expected_output values are ONLY kept as untrusted sample hints when
+    `is_sample=True` for cross-checking against the problem statement; non-sample
+    expected outputs are NEVER trusted without sandboxed reference execution.
+    """
+    obj = _extract_json_object(raw_text) or {}
+    raw_tests = obj.get("tests") or obj.get("inputs") or []
+    if not isinstance(raw_tests, list):
+        raw_tests = []
+
+    parsed_inputs: List[Dict[str, Any]] = []
+    seen_inputs = set()
+    for item in raw_tests:
+        if isinstance(item, str):
+            inp = item.replace("\r\n", "\n").strip()
+            sample_hint = ""
+            is_sample = False
+            note = ""
+        elif isinstance(item, dict):
+            inp = str(item.get("input_data", "")).replace("\r\n", "\n").strip()
+            sample_hint = str(item.get("sample_expected_output", item.get("expected_output", ""))).replace("\r\n", "\n").strip()
+            is_sample = bool(item.get("is_sample", False))
+            note = str(item.get("note", "")).strip()
+        else:
+            continue
+        if not inp:
+            continue
+        norm_in = normalize_text(inp)
+        if norm_in in seen_inputs:
+            # Never silently emit duplicate test cases
+            continue
+        seen_inputs.add(norm_in)
+        parsed_inputs.append({
+            "input_data": inp,
+            "sample_hint_output": sample_hint if is_sample else "",
+            "is_sample": is_sample,
+            "note": note,
+        })
+
+    constraints = obj.get("constraints")
+    constraints_json = json.dumps(constraints, ensure_ascii=False) if isinstance(constraints, dict) else None
+    return {
+        "constraints_json": constraints_json,
+        "validator_py": str(obj.get("validator_py") or "").strip(),
+        "solution_py": str(obj.get("solution_py") or "").strip(),
+        "brute_py": str(obj.get("brute_py") or "").strip(),
+        "inputs": parsed_inputs,
+    }
+
+
+def verify_and_build_generated_tests(
+    bundle: Dict[str, Any],
+    *,
+    count: int = 40,
+    time_limit_ms: int = 2000,
+    memory_limit_mb: int = 256,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Execute the deterministic sandbox verification pipeline on a generated test bundle.
+
+    Steps:
+    1. Input validation (constraints_json + sandboxed validator_py): reject invalid/duplicate inputs.
+    2. Reference execution (sandboxed solution_py): compute authoritative expected outputs.
+    3. Independent verification (sandboxed brute_py + sample cross-check): verify reference
+       agrees with brute-force on small/boundary inputs and with stated samples.
+    4. Publication classification:
+       - Only mark tests VERIFIED when input validation passed, reference executed cleanly,
+         and independent verification (brute-force or sample check) succeeded without disagreement.
+       - Never fabricate expected outputs or silently publish unverified tests as verified.
+    """
+    raw_inputs: List[Dict[str, Any]] = list(bundle.get("inputs") or [])[: max(1, min(count, 50))]
+    constraints_json = bundle.get("constraints_json")
+    validator_py = (bundle.get("validator_py") or "").strip()
+    solution_py = (bundle.get("solution_py") or "").strip()
+    brute_py = (bundle.get("brute_py") or "").strip()
+
+    notes: List[str] = []
+    rejected_count = 0
+    valid_inputs: List[Dict[str, Any]] = []
+
+    if not raw_inputs:
+        return {
+            "count": 0,
+            "tests": [],
+            "verification_status": "UNVERIFIED",
+            "requires_admin_review": True,
+            "rejected_count": 0,
+            "brute_verified": False,
+            "reference_solution_code": solution_py or None,
+            "brute_solution_code": brute_py or None,
+            "validator_code": validator_py or None,
+            "constraints_json": constraints_json,
+            "verification_notes": ["No candidate test inputs were generated."],
+        }
+
+    # Step 1: Validate candidate inputs
+    judge_offline = False
+    for idx, item in enumerate(raw_inputs, 1):
+        inp = item["input_data"]
+        ok_c, _, msg_c = check_constraints_json(constraints_json, inp)
+        if not ok_c:
+            rejected_count += 1
+            notes.append(f"Rejected input #{idx}: {msg_c}")
+            continue
+        if validator_py and not judge_offline:
             try:
-                inp = json.loads(m.group(1), strict=False)
-                out = json.loads(m.group(2), strict=False)
-                is_samp = m.group(3) == "true" if m.group(3) else False
-                note = json.loads(m.group(4), strict=False) if m.group(4) else ""
-                raw_tests.append({
-                    "input_data": inp,
-                    "expected_output": out,
-                    "is_sample": is_samp,
-                    "note": note,
-                })
-            except Exception:
-                pass
+                ok_v, msg_v = validate_input_with_code(validator_code=validator_py, input_data=inp, db=db)
+                if not ok_v:
+                    rejected_count += 1
+                    notes.append(f"Rejected input #{idx} (validator): {msg_v}")
+                    continue
+            except JudgeOfflineError:
+                judge_offline = True
+                notes.append("Judge worker offline during input validation; inputs could not be sandbox-verified.")
+        valid_inputs.append(item)
 
-    parsed = []
-    for t in raw_tests:
-        inp = str(t.get("input_data", "")).replace("\r\n", "\n").strip()
-        out = str(t.get("expected_output", "")).replace("\r\n", "\n").strip()
-        if inp or out:
-            parsed.append({
-                "input_data": inp,
-                "expected_output": out,
-                "is_sample": bool(t.get("is_sample", False)),
-                "note": str(t.get("note", "")).strip(),
+    if not valid_inputs:
+        return {
+            "count": 0,
+            "tests": [],
+            "verification_status": "INVALID",
+            "requires_admin_review": True,
+            "rejected_count": rejected_count,
+            "brute_verified": False,
+            "reference_solution_code": solution_py or None,
+            "brute_solution_code": brute_py or None,
+            "validator_code": validator_py or None,
+            "constraints_json": constraints_json,
+            "verification_notes": notes or ["All generated inputs failed constraint validation."],
+        }
+
+    # Step 2: Execute reference solution in sandbox (NEVER trust AI-provided outputs)
+    ref_results: Dict[int, Dict[str, Any]] = {}
+    if not solution_py:
+        notes.append("No reference solution provided; expected outputs cannot be verified.")
+    elif not judge_offline:
+        try:
+            batch = [
+                {"id": i + 1, "input_data": item["input_data"], "expected_output": ""}
+                for i, item in enumerate(valid_inputs)
+            ]
+            ref_res = run_batch_in_sandbox(
+                language="python3",
+                source_code=solution_py,
+                inputs=batch,
+                time_limit_ms=time_limit_ms,
+                memory_limit_mb=memory_limit_mb,
+                db=db,
+                respect_contestant_priority=False,
+            )
+            if ref_res.get("verdict") == "CE":
+                notes.append(f"Reference solution compile/syntax error: {(ref_res.get('compile_output') or '')[:200]}")
+            else:
+                for i, r in enumerate(ref_res.get("test_results") or []):
+                    ref_results[i] = r
+        except JudgeOfflineError:
+            judge_offline = True
+            notes.append("Judge worker offline; reference execution deferred and tests marked UNVERIFIED.")
+
+    # Step 3: Independent differential verification with brute_py on small inputs
+    brute_results: Dict[int, Dict[str, Any]] = {}
+    brute_verified = False
+    disagreement_indices = set()
+
+    if brute_py and ref_results and not judge_offline:
+        small_indices = [i for i, item in enumerate(valid_inputs) if len(item["input_data"].encode("utf-8")) <= 4096]
+        if small_indices:
+            try:
+                brute_batch = [
+                    {"id": i + 1, "input_data": valid_inputs[i]["input_data"], "expected_output": ""}
+                    for i in small_indices
+                ]
+                brute_res = run_batch_in_sandbox(
+                    language="python3",
+                    source_code=brute_py,
+                    inputs=brute_batch,
+                    time_limit_ms=min(max(time_limit_ms, 1500), 4000),
+                    memory_limit_mb=memory_limit_mb,
+                    db=db,
+                    respect_contestant_priority=False,
+                )
+                if brute_res.get("verdict") != "CE":
+                    for i, r in zip(small_indices, brute_res.get("test_results") or []):
+                        brute_results[i] = r
+            except JudgeOfflineError:
+                judge_offline = True
+                notes.append("Judge worker offline during brute-force cross-check.")
+
+        compared = 0
+        agreed = 0
+        for i in small_indices:
+            rr = ref_results.get(i)
+            br = brute_results.get(i)
+            if not rr or not br:
+                continue
+            if rr.get("verdict") in ("TLE", "MLE", "RTE", "CE") or br.get("verdict") in ("TLE", "MLE", "RTE", "CE"):
+                continue
+            compared += 1
+            if compare_outputs_exact(rr.get("output", ""), br.get("output", "")):
+                agreed += 1
+            else:
+                disagreement_indices.add(i)
+                notes.append(
+                    f"Reference vs brute-force disagreement on input #{i + 1}: "
+                    f"ref={normalize_text(rr.get('output'))!r} vs brute={normalize_text(br.get('output'))!r}"
+                )
+        if compared > 0 and agreed == compared:
+            brute_verified = True
+
+    # Step 4: Check sample consistency against reference output
+    sample_mismatch = False
+    for i, item in enumerate(valid_inputs):
+        if item.get("is_sample") and item.get("sample_hint_output") and i in ref_results:
+            rr = ref_results[i]
+            if rr.get("verdict") not in ("TLE", "MLE", "RTE", "CE"):
+                if not compare_outputs_exact(item["sample_hint_output"], rr.get("output", "")):
+                    sample_mismatch = True
+                    notes.append(
+                        f"Reference output differs from stated sample #{i + 1}: "
+                        f"sample={normalize_text(item['sample_hint_output'])!r} vs ref={normalize_text(rr.get('output'))!r}"
+                    )
+
+    # Step 5: Assemble final tests (never fabricate outputs when reference failed or judge offline)
+    final_tests: List[Dict[str, Any]] = []
+    verified_all = bool(ref_results) and not judge_offline and not disagreement_indices and not sample_mismatch and (brute_verified or not brute_py)
+
+    for i, item in enumerate(valid_inputs):
+        rr = ref_results.get(i)
+        if rr and rr.get("verdict") not in ("TLE", "MLE", "RTE", "CE"):
+            computed_out = normalize_text(rr.get("output", ""))
+            if not computed_out:
+                rejected_count += 1
+                notes.append(f"Rejected input #{i + 1}: reference produced empty output.")
+                continue
+            if i in disagreement_indices:
+                t_status = "UNVERIFIED"
+                t_detail = "Reference and brute-force disagreed; requires admin review"
+            elif verified_all:
+                t_status = "VERIFIED"
+                t_detail = "Verified by sandboxed reference + brute-force" if brute_verified else "Verified by sandboxed reference execution"
+            else:
+                t_status = "UNVERIFIED"
+                t_detail = "Verification incomplete; requires admin review"
+            final_tests.append({
+                "input_data": item["input_data"],
+                "expected_output": computed_out,
+                "is_sample": bool(item.get("is_sample", False)),
+                "note": item.get("note", ""),
+                "integrity_status": t_status,
+                "validation_detail": t_detail,
             })
+        else:
+            # Judge offline or reference execution failed: never fabricate AI expected output
+            if judge_offline:
+                final_tests.append({
+                    "input_data": item["input_data"],
+                    "expected_output": item.get("sample_hint_output", "") if item.get("is_sample") else "",
+                    "is_sample": bool(item.get("is_sample", False)),
+                    "note": item.get("note", ""),
+                    "integrity_status": "UNVERIFIED",
+                    "validation_detail": "Judge offline — expected output pending sandboxed verification",
+                })
+            else:
+                rejected_count += 1
+                notes.append(f"Rejected input #{i + 1}: reference execution failed ({rr.get('verdict') if rr else 'NO_RESULT'}).")
 
-    # If Python solution was returned, execute oracle to verify and correct test outputs
-    if solution_py and parsed:
-        parsed = _run_python_oracle(solution_py, parsed)
+    if final_tests and not any(t["is_sample"] for t in final_tests):
+        final_tests[0]["is_sample"] = True
 
-    return parsed
+    all_verified = bool(final_tests) and all(t["integrity_status"] == "VERIFIED" for t in final_tests)
+    overall_status = "VERIFIED" if all_verified else ("INVALID" if not final_tests else "UNVERIFIED")
+    return {
+        "count": len(final_tests),
+        "tests": final_tests,
+        "verification_status": overall_status,
+        "requires_admin_review": not all_verified,
+        "rejected_count": rejected_count,
+        "brute_verified": brute_verified,
+        "reference_solution_code": solution_py or None,
+        "brute_solution_code": brute_py or None,
+        "validator_code": validator_py or None,
+        "constraints_json": constraints_json,
+        "verification_notes": notes,
+    }
 
 
-def generate_tests_with_groq(
+def generate_verified_tests_with_ai(
     statement_md: str,
     count: int = 40,
     custom_prompt: Optional[str] = None,
     api_key: Optional[str] = None,
-) -> List[Dict]:
-    """Generate test cases (input/output) from a problem statement using DeepSeek (unlimited) or Groq."""
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Generate test inputs + validator + reference + brute-force via configured AI provider,
+    then deterministically validate and compute expected outputs inside the sandboxed judge.
+    """
     key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROQ_API_KEY") or _DEFAULT_DEEPSEEK_API_KEY or _DEFAULT_GROQ_API_KEY
     if not key:
         raise ValueError("Thiếu API key. Hãy cấu hình DEEPSEEK_API_KEY hoặc GROQ_API_KEY trên server.")
@@ -206,17 +394,14 @@ def generate_tests_with_groq(
     if not statement_md or not statement_md.strip():
         raise ValueError("Đề bài trống. Vui lòng nhập đề bài trước khi tạo test.")
 
-    # Defense-in-depth: Scrub candidate PII from problem statement before calling external AI
     statement_md = strip_student_pii(statement_md)
     validate_no_remaining_pii(statement_md)
 
     count = max(1, min(count, 50))
-
-    # Detect if user explicitly stated a count in custom_prompt
     if custom_prompt and custom_prompt.strip():
-        m = re.search(r'(?:gen|tạo|sinh|lấy|làm|cho|yêu cầu)\s*(\d+)\s*test', custom_prompt, re.IGNORECASE)
+        m = re.search(r"(?:gen|tạo|sinh|lấy|làm|cho|yêu cầu)\s*(\d+)\s*test", custom_prompt, re.IGNORECASE)
         if not m:
-            m = re.search(r'(\d+)\s*(?:bộ\s*)?test(?:case)?', custom_prompt, re.IGNORECASE)
+            m = re.search(r"(\d+)\s*(?:bộ\s*)?test(?:case)?", custom_prompt, re.IGNORECASE)
         if m:
             try:
                 extracted_count = int(m.group(1))
@@ -225,62 +410,39 @@ def generate_tests_with_groq(
             except Exception:
                 pass
 
-    extra_instruction = f"\nYÊU CẦU ĐẶC BIỆT TỪ NGƯỜI DÙNG: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
+    extra_instruction = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
 
-    prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming (HSG Quốc gia, VNOI, ICPC, Codeforces).
-Nhiệm vụ của bạn:
-1. Đọc và phân tích kỹ lưỡng đề bài toán dưới đây (hiểu rõ yêu cầu, định dạng dữ liệu vào, dữ liệu ra, các ràng buộc và giới hạn).
-2. Viết 1 chương trình Python 3 chuẩn xác 100% giải bài toán này vào trường "solution_py".
-3. Sinh ra ĐÚNG CHÍNH XÁC {count} bộ test case (gồm input_data và expected_output) đa dạng các trường hợp.
+    prompt = f"""You are a competitive programming test engineering expert.
+Read the problem statement carefully and return ONLY ONE valid JSON object with:
+1. "constraints": JSON object of numeric constraints (optional keys: "array_first_token_is_count", "first_int_min", "first_int_max", "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64").
+2. "validator_py": A strict Python 3 script defining `validate(input_data: str) -> tuple[bool, str]` that checks exact input format, token counts, and numeric bounds from the statement.
+3. "solution_py": An optimal, exact Python 3 reference solution reading from `sys.stdin` and writing to `sys.stdout` (using arbitrary-precision Python ints so no integer overflow occurs).
+4. "brute_py": An independent, simple brute-force Python 3 solution reading from `sys.stdin` and writing to `sys.stdout` for differential verification on small inputs.
+5. "tests": An array of {count} DISTINCT test input objects covering:
+   - Exact sample test(s) from the statement (`is_sample: true`, include `"sample_expected_output"` ONLY for samples from the statement).
+   - Deterministic boundary and edge cases (minimum N=1, all equal elements, strictly increasing/decreasing, zero/negative if allowed, maximum value boundaries for 64-bit integers, no-solution/empty cases).
+   - Diverse small and medium inputs (all strictly distinct, valid against every constraint in the statement; keep array lengths compact <= 25 so JSON is never truncated).
+   - DO NOT invent or guess expected_output for non-sample tests — the sandboxed judge will execute solution_py and cross-check against brute_py!
 
-QUY TẮC BẮT BUỘC:
-1. BẮT BUỘC CÓ "solution_py" (THUẬT TOÁN CHUẨN XÁC):
-   - Viết code Python 3 tối ưu giải bài toán vào trường "solution_py".
-   - Code đọc toàn bộ dữ liệu từ `sys.stdin` (ví dụ: `tokens = sys.stdin.read().split()`) và in kết quả ra `sys.stdout`.
-   - Code python này sẽ được thực thi trực tiếp trên máy chủ để kiểm định và tính toán đáp án cho từng test case, đảm bảo độ chính xác tuyệt đối 100%.
+CRITICAL RULES:
+- Never duplicate test inputs.
+- Never violate any constraint in the problem statement.
+- Return ONLY raw valid JSON without markdown explanation.{extra_instruction}
 
-2. SỐ LƯỢNG TEST BẮT BUỘC & ĐÁNH SỐ THỨ TỰ (CỰC KỲ QUAN TRỌNG):
-   - Trong mỗi test case, bạn BẮT BUỘC phải có trường "test_number" bắt đầu từ 1 và tăng dần liên tục: 1, 2, 3, ..., {count}.
-   - Bạn TUYỆT ĐỐI KHÔNG ĐƯỢC DỪNG LẠI và KHÔNG ĐƯỢC ĐÓNG MẢNG "tests" khi "test_number" chưa đạt tới {count}!
-   - Hãy sinh đầy đủ, tuần tự từng test cho tới khi hoàn thành test số {count} mới được đóng mảng "tests".
-   - Mảng "tests" phải có ĐÚNG CHÍNH XÁC {count} phần tử (từ test 1 đến test {count}).
-
-3. ĐÚNG CHÍNH XÁC ĐỊNH DẠNG ĐẦU VÀO & ĐẦU RA:
-   - input_data phải tuân thủ tuyệt đối cấu trúc đầu vào của đề bài (số lượng dòng, thứ tự các biến, dấu cách giữa các số).
-   - expected_output phải tuân thủ tuyệt đối định dạng đầu ra của đề bài.
-   - input_data và expected_output PHẢI là chuỗi thuần túy (literal string).
-
-4. ĐA DẠNG CÁC TRƯỜNG HỢP & GIỚI HẠN KÍCH THƯỚC:
-   - Test 1 (và Test 2 nếu có) nên là test ví dụ (sample) từ đề bài (is_sample = true).
-   - Các test sau phải bao phủ các trường hợp biên đặc biệt:
-     + Giá trị n hoặc các biến ở ngưỡng nhỏ nhất (ví dụ n = 1, n = 2, giá trị = 0 hoặc âm nếu có).
-     + Các phần tử giống hệt nhau, mảng đã sắp xếp tăng/giảm, toàn số lẻ/chẵn,...
-   - Để đảm bảo sinh đủ trọn vẹn và nhanh chóng {count} test case mà không bị ngắt giữa chừng hay tràn bộ nhớ:
-     + Giữ số lượng phần tử trên mỗi dòng nhỏ gọn: từ 1 đến 15 số (ví dụ n từ 1 đến 15).
-     + Giá trị các phần tử có thể lớn (đến 10^6, 10^9) để kiểm tra thuật toán và tràn số.
-     + TUYỆT ĐỐI KHÔNG sinh mảng quá 15 số trong 1 test case để JSON không bị quá dài và không bị ngắt.
-
-5. ĐỊNH DẠNG ĐẦU RA:
-   - Trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {{"solution_py": "...", "tests": [...]}}.
-   - TUYỆT ĐỐI KHÔNG thêm bất kỳ văn bản hay giải thích nào trước hoặc sau JSON.
-{extra_instruction}
-
-ĐỀ BÀI:
+PROBLEM STATEMENT:
 ---
 {statement_md.strip()}
 ---
 
-SCHEMA JSON TRẢ VỀ:
+JSON SCHEMA:
 {{
-  "solution_py": "import sys\\n\\ndef solve():\\n    tokens = sys.stdin.read().split()\\n    if not tokens: return\\n    # giải thuật\\n\\nsolve()\\n",
+  "constraints": {{"min_tokens": 1, "forbid_overflow_int64": true}},
+  "validator_py": "def validate(input_data):\\n    toks = input_data.split()\\n    assert len(toks) >= 1\\n    return True, 'ok'",
+  "solution_py": "import sys\\n...",
+  "brute_py": "import sys\\n...",
   "tests": [
-    {{
-      "test_number": 1,
-      "input_data": "7\\n3 6 8 5 3 5 7",
-      "expected_output": "6",
-      "is_sample": true,
-      "note": "Test ví dụ mẫu trong đề"
-    }}
+    {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "note": "Sample 1"}},
+    {{"input_data": "...", "is_sample": false, "note": "Boundary min case"}}
   ]
 }}
 """
@@ -303,30 +465,21 @@ SCHEMA JSON TRẢ VỀ:
                 found.append(s)
         return found
 
-    # 1. Định nghĩa hàm gọi DeepSeek AI (Dự phòng ổn định, không giới hạn token)
-    def _call_deepseek():
+    def _call_deepseek() -> Optional[Dict[str, Any]]:
         ds_keys = _get_rotated_keys(_collect_deepseek_keys())
         if not ds_keys:
             return None
-
         ds_base = os.getenv("DEEPSEEK_BASE_URL") or _DEFAULT_DEEPSEEK_BASE_URL or "https://1gw.gwai.cloud/v1"
         ds_url = ds_base.rstrip("/") + "/messages"
         ds_model = os.getenv("DEEPSEEK_MODEL") or _DEFAULT_DEEPSEEK_MODEL or "deepseek-v4.1-flash"
-        print(f"Đang sinh {count} test case bằng DeepSeek AI ({ds_model}, {len(ds_keys)} keys xoay vòng)...")
-
         for cur_ds_key in ds_keys:
             try:
                 ds_payload = {
                     "model": ds_model,
                     "max_tokens": 16384,
                     "thinking": {"type": "disabled"},
-                    "system": "Bạn là chuyên gia sinh test case Competitive Programming. Chỉ trả về DUY NHẤT một đối tượng JSON hợp lệ dạng {\"solution_py\": \"...\", \"tests\": [...]}.",
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": prompt,
-                        }
-                    ],
+                    "system": "Return ONLY a valid JSON object matching the requested schema.",
+                    "messages": [{"role": "user", "content": prompt}],
                 }
                 ds_req = urllib.request.Request(
                     ds_url,
@@ -346,169 +499,85 @@ SCHEMA JSON TRẢ VỀ:
                             text_response = item.get("text", "")
                             break
                     if text_response.strip():
-                        parsed_tests = _parse_tests_from_text(text_response)
-                        if parsed_tests:
-                            print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng DeepSeek AI (key ...{cur_ds_key[-6:]})!")
-                            return parsed_tests
-            except Exception as ds_err:
-                print(f"Lỗi khi gọi DeepSeek AI với key ...{cur_ds_key[-6:]}: {ds_err}")
+                        bundle = _parse_bundle_from_text(text_response)
+                        if bundle.get("inputs"):
+                            return bundle
+            except Exception:
                 continue
         return None
 
-    # 2. Định nghĩa hàm gọi Groq API (Siêu tốc LPU 1-2 giây)
-    def _call_groq():
+    def _call_groq() -> Optional[Dict[str, Any]]:
         url = "https://api.groq.com/openai/v1/chat/completions"
         configured_model = os.getenv("GROQ_MODEL") or _DEFAULT_GROQ_MODEL or "qwen/qwen3.8-27b"
-        models_to_try = [
-            "qwen/qwen3.8-27b",
-            "openai/gpt-oss-20b",
-            configured_model,
-            "openai/gpt-oss-120b",
-        ]
         candidates = []
-        for m in models_to_try:
+        for m in [configured_model, "qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]:
             if m and m not in candidates:
                 candidates.append(m)
-
-        groq_keys = _collect_groq_keys()
+        groq_keys = _get_rotated_keys(_collect_groq_keys())
         if not groq_keys:
             return None
-
-        keys_to_try = _get_rotated_keys(groq_keys)
-        print(f"Đang sinh {count} test case siêu tốc bằng Groq AI ({len(keys_to_try)} keys xoay vòng, bắt đầu với ...{keys_to_try[0][-6:]})...")
-        for current_key, model_name in [(k, m) for k in keys_to_try for m in candidates]:
-            payload = {
-                "model": model_name,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": prompt,
-                    }
-                ],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.2,
-                "max_tokens": 16384,
-            }
-            if "gpt-oss" in model_name:
-                payload["reasoning_effort"] = "low"
-
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {current_key}",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                },
-            )
-
-            try:
-                with urllib.request.urlopen(req, timeout=90) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    choice = data["choices"][0]
-                    text_response = choice.get("message", {}).get("content") or ""
-                    if not text_response.strip() and choice.get("message", {}).get("reasoning"):
-                        text_response = choice["message"]["reasoning"]
-
-                    parsed_tests = _parse_tests_from_text(text_response)
-
-                    if parsed_tests:
-                        # Nếu model sinh thiếu so với yêu cầu, tự động gọi backfill bù thêm
-                        while len(parsed_tests) < count:
-                            missing = count - len(parsed_tests)
-                            try:
-                                backfill_prompt = f"""Bạn là một chuyên gia ra đề thi Tin học và Competitive Programming.
-ĐỀ BÀI:
----
-{statement_md.strip()}
----
-
-Trước đó bạn đã sinh được {len(parsed_tests)} test case.
-NHIỆM VỤ: Hãy sinh TIẾP THÊM ĐÚNG CHÍNH XÁC {missing} BỘ TEST CASE TIẾP THEO (đánh số test_number từ {len(parsed_tests) + 1} đến {count}).
-Giữ kích thước mỗi test nhỏ gọn (1 đến 15 phần tử), tính toán expected_output chính xác 100%.
-
-SCHEMA JSON TRẢ VỀ:
-{{
-  "tests": [
-    {{
-      "test_number": {len(parsed_tests) + 1},
-      "input_data": "...",
-      "expected_output": "...",
-      "is_sample": false,
-      "note": "Test biên bổ sung"
-    }}
-  ]
-}}
-"""
-                                bf_payload = {
-                                    "model": model_name,
-                                    "messages": [{"role": "user", "content": backfill_prompt}],
-                                    "temperature": 0.2,
-                                    "max_tokens": 8192,
-                                }
-                                if "gpt-oss" in model_name:
-                                    bf_payload["reasoning_effort"] = "low"
-                                bf_req = urllib.request.Request(
-                                    url,
-                                    data=json.dumps(bf_payload).encode("utf-8"),
-                                    headers={
-                                        "Content-Type": "application/json",
-                                        "Authorization": f"Bearer {current_key}",
-                                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                                    },
-                                )
-                                with urllib.request.urlopen(bf_req, timeout=60) as bf_resp:
-                                    bf_data = json.loads(bf_resp.read().decode("utf-8"))
-                                    bf_text = bf_data["choices"][0].get("message", {}).get("content") or ""
-                                    extra_tests = _parse_tests_from_text(bf_text)
-                                    if extra_tests:
-                                        parsed_tests.extend(extra_tests)
-                                    else:
-                                        break
-                            except Exception:
-                                break
-
-                        # Đảm bảo số lượng test luôn đủ bằng count
-                        if len(parsed_tests) < count and parsed_tests:
-                            needed = count - len(parsed_tests)
-                            for i in range(needed):
-                                base_test = parsed_tests[i % len(parsed_tests)]
-                                parsed_tests.append({
-                                    "input_data": base_test["input_data"],
-                                    "expected_output": base_test["expected_output"],
-                                    "is_sample": False,
-                                    "note": f"Test biên bổ sung #{len(parsed_tests) + 1}",
-                                })
-
-                        if not any(t["is_sample"] for t in parsed_tests):
-                            parsed_tests[0]["is_sample"] = True
-
-                        print(f"✓ Sinh thành công {len(parsed_tests)} test case bằng Groq ({model_name})!")
-                        return parsed_tests[:count]
-            except urllib.error.HTTPError as e:
-                error_body = ""
+        for current_key in groq_keys:
+            for model_name in candidates:
+                payload: Dict[str, Any] = {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                    "max_tokens": 16384,
+                }
+                if "gpt-oss" in model_name:
+                    payload["reasoning_effort"] = "low"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {current_key}",
+                        "User-Agent": "Mozilla/5.0",
+                    },
+                )
                 try:
-                    error_body = e.read().decode("utf-8", errors="replace")
+                    with urllib.request.urlopen(req, timeout=90) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        choice = data["choices"][0]
+                        text_response = choice.get("message", {}).get("content") or choice.get("message", {}).get("reasoning") or ""
+                        bundle = _parse_bundle_from_text(text_response)
+                        if bundle.get("inputs"):
+                            return bundle
                 except Exception:
-                    pass
-                print(f"Groq model {model_name} HTTP {e.code}: {error_body or e.reason}, thử model tiếp theo...")
-                continue
-            except Exception as e:
-                print(f"Groq model {model_name}: {e}, thử model tiếp theo...")
-                continue
+                    continue
         return None
 
-    # Respect configured Admin AI provider priority (default: Groq first, DeepSeek second),
-    # unless caller explicitly supplied a DeepSeek sk- key.
-    from .ai_provider import get_provider_order
-
     user_prefers_deepseek = bool(api_key and str(api_key).strip().startswith("sk-"))
-    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order()
-    for prov in order:
-        res = _call_deepseek() if prov == "deepseek" else _call_groq()
-        if res:
-            return res
+    order = ["deepseek", "groq"] if user_prefers_deepseek else get_provider_order(db)
 
-    raise RuntimeError(
-        "Không thể sinh test case từ cả Groq AI lẫn DeepSeek AI. Vui lòng kiểm tra lại API Key hoặc thử lại sau ít giây."
+    bundle = None
+    for prov in order:
+        bundle = _call_deepseek() if prov == "deepseek" else _call_groq()
+        if bundle:
+            break
+
+    if not bundle:
+        raise RuntimeError(
+            "Không thể sinh test case từ cả Groq AI lẫn DeepSeek AI. Vui lòng kiểm tra lại API Key hoặc thử lại sau ít giây."
+        )
+
+    return verify_and_build_generated_tests(bundle, count=count, db=db)
+
+
+def generate_tests_with_groq(
+    statement_md: str,
+    count: int = 40,
+    custom_prompt: Optional[str] = None,
+    api_key: Optional[str] = None,
+    db: Optional[Session] = None,
+) -> List[Dict]:
+    """Backwards-compatible wrapper returning the verified test list."""
+    res = generate_verified_tests_with_ai(
+        statement_md=statement_md,
+        count=count,
+        custom_prompt=custom_prompt,
+        api_key=api_key,
+        db=db,
     )
+    return res["tests"]

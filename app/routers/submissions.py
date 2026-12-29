@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session, joinedload
 
 from .. import config
 from ..judge_pool import (
+    begin_contestant_judge,
     call_judge_http,
+    end_contestant_judge,
     get_active_judge_mode,
     get_judge_nodes,
     has_active_judge_configured,
@@ -97,7 +99,12 @@ def _call_docker_judge(
                 "message": "Máy chủ chấm bài Docker (JUDGE_SERVER_URL / JUDGE_NODES) chưa được cấu hình.",
             },
         )
-    tcs = test_cases if test_cases is not None else (p.test_cases or [])
+    if test_cases is not None:
+        tcs = test_cases
+    else:
+        all_tcs = list(p.test_cases or [])
+        non_q = [tc for tc in all_tcs if not getattr(tc, "is_quarantined", False)]
+        tcs = non_q or all_tcs
     payload = {
         "language": language,
         "source_code": source_code,
@@ -113,7 +120,11 @@ def _call_docker_judge(
             for tc in tcs
         ],
     }
-    return call_judge_http("/judge", payload, method="POST", timeout=120 if mode == "vps" else 60, db=db, mode=mode)
+    begin_contestant_judge()
+    try:
+        return call_judge_http("/judge", payload, method="POST", timeout=120 if mode == "vps" else 60, db=db, mode=mode)
+    finally:
+        end_contestant_judge()
 
 
 _VERDICT_COLORS = {
