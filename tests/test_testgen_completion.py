@@ -410,6 +410,64 @@ def test_ai_returns_exact_40_tests():
 
 
 # ---------------------------------------------------------------------------
+# 14. Phase 2: Complexity-aware brute-force gating & timeout circuit breaker
+# ---------------------------------------------------------------------------
+def test_complexity_aware_brute_gating_and_circuit_breaker():
+    from app.testgen_service import is_brute_eligible, _trip_brute_breaker
+
+    # Small byte-length (13 bytes) but huge integer N = 10^12 -> MUST NOT run O(N) brute-force
+    ok_large, reason_large = is_brute_eligible(
+        "1000000000000",
+        brute_domain={"max_n": 10000, "max_val": 10000, "max_tokens": 10},
+    )
+    assert ok_large is False
+    assert "max_val" in reason_large
+
+    # Small N = 50 -> eligible
+    ok_small, _ = is_brute_eligible("50", brute_domain={"max_n": 10000, "max_val": 10000}, brute_hash="bhash_test")
+    assert ok_small is True
+
+    # Trip circuit breaker on N = 50 -> subsequent N >= 50 is skipped immediately
+    _trip_brute_breaker("bhash_test", "50")
+    ok_after_trip, reason_trip = is_brute_eligible(
+        "100",
+        brute_domain={"max_n": 10000, "max_val": 10000},
+        brute_hash="bhash_test",
+    )
+    assert ok_after_trip is False
+    assert "circuit_breaker" in reason_trip
+
+
+# ---------------------------------------------------------------------------
+# 15. Phase 2: Targeted AI self-repair on conflicting generator/validator
+# ---------------------------------------------------------------------------
+def test_targeted_ai_self_repair_fixes_conflicting_generator():
+    calls = {"n": 0}
+
+    def repair_ai(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Initial spec has a buggy generator_py that produces negative numbers violating a >= 1
+            bad_gen = "def generate_case(category, seed):\n    return f'-{seed} 5'\n"
+            return _spec_json(initial_tests=[_make_pair(0, is_sample=True)], generator_py=bad_gen)
+        # Targeted repair request receives REJECTION DIAGNOSTICS and fixes generator_py
+        assert "REJECTION DIAGNOSTICS" in prompt
+        good_gen = "def generate_case(category, seed):\n    return f'{seed + 10} {seed * 2 + 3}'\n"
+        return json.dumps({"generator_py": good_gen})
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            res = generate_verified_tests_with_ai(SUM_STATEMENT, db=db, ai_caller=repair_ai)
+
+        assert res["status"] == "completed"
+        assert res["verified_count"] == 40
+        assert calls["n"] == 2  # 1 initial + 1 targeted repair
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # 5. Scenario: AI returns >40 tests (52) -> selects exact 40 preserving coverage
 # ---------------------------------------------------------------------------
 def test_ai_returns_more_than_40_selects_exact_40_preserving_coverage():
@@ -805,5 +863,63 @@ def generate_case(category, seed):
         assert res["status"] == "completed"
         assert res["verified_count"] == 40
         assert len(res["tests"]) == 40
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Phase 2: Complexity-aware brute-force gating & timeout circuit breaker
+# ---------------------------------------------------------------------------
+def test_complexity_aware_brute_gating_and_circuit_breaker():
+    from app.testgen_service import is_brute_eligible, _trip_brute_breaker
+
+    # Small byte-length (13 bytes) but huge integer N = 10^12 -> MUST NOT run O(N) brute-force
+    ok_large, reason_large = is_brute_eligible(
+        "1000000000000",
+        brute_domain={"max_n": 10000, "max_val": 10000, "max_tokens": 10},
+    )
+    assert ok_large is False
+    assert "max_val" in reason_large
+
+    # Small N = 50 -> eligible
+    ok_small, _ = is_brute_eligible("50", brute_domain={"max_n": 10000, "max_val": 10000}, brute_hash="bhash_test")
+    assert ok_small is True
+
+    # Trip circuit breaker on N = 50 -> subsequent N >= 50 is skipped immediately
+    _trip_brute_breaker("bhash_test", "50")
+    ok_after_trip, reason_trip = is_brute_eligible(
+        "100",
+        brute_domain={"max_n": 10000, "max_val": 10000},
+        brute_hash="bhash_test",
+    )
+    assert ok_after_trip is False
+    assert "circuit_breaker" in reason_trip
+
+
+# ---------------------------------------------------------------------------
+# 15. Phase 2: Targeted AI self-repair on conflicting generator/validator
+# ---------------------------------------------------------------------------
+def test_targeted_ai_self_repair_fixes_conflicting_generator():
+    calls = {"n": 0}
+
+    def repair_ai(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Initial spec has a buggy generator_py that produces negative numbers violating a >= 1
+            bad_gen = "def generate_case(category, seed):\n    return f'-{seed} 5'\n"
+            return _spec_json(initial_tests=[_make_pair(0, is_sample=True)], generator_py=bad_gen)
+        # Targeted repair request receives REJECTION DIAGNOSTICS and fixes generator_py
+        assert "REJECTION DIAGNOSTICS" in prompt
+        good_gen = "def generate_case(category, seed):\n    return f'{seed + 10} {seed * 2 + 3}'\n"
+        return json.dumps({"generator_py": good_gen})
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            res = generate_verified_tests_with_ai(SUM_STATEMENT, db=db, ai_caller=repair_ai)
+
+        assert res["status"] == "completed"
+        assert res["verified_count"] == 40
+        assert calls["n"] == 2  # 1 initial + 1 targeted repair
     finally:
         db.close()

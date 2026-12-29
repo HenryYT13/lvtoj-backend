@@ -580,6 +580,7 @@ def verify_and_build_generated_tests(
     generator_py = (bundle.get("generator_py") or "").strip()
 
     notes: List[str] = []
+    rejection_diagnostics: List[Dict[str, Any]] = []
     rejected_count = 0
     duplicate_count = int(bundle.get("duplicates_in_bundle", 0))
     valid_inputs: List[Dict[str, Any]] = []
@@ -622,6 +623,13 @@ def verify_and_build_generated_tests(
         if not ok_c:
             rejected_count += 1
             notes.append(f"Rejected input #{idx}: {msg_c}")
+            rejection_diagnostics.append({
+                "stage": "constraints_json",
+                "reason": msg_c,
+                "failing_input": inp[:200],
+                "category": item.get("category"),
+                "note": item.get("note"),
+            })
             continue
         pre_valid.append({**item, "input_data": inp})
 
@@ -638,6 +646,13 @@ def verify_and_build_generated_tests(
                 if not ok_v:
                     rejected_count += 1
                     notes.append(f"Rejected input #{idx} (validator): {msg_v}")
+                    rejection_diagnostics.append({
+                        "stage": "validator_py",
+                        "reason": msg_v,
+                        "failing_input": item["input_data"][:200],
+                        "category": item.get("category"),
+                        "note": item.get("note"),
+                    })
                 else:
                     valid_inputs.append(item)
     else:
@@ -660,6 +675,7 @@ def verify_and_build_generated_tests(
             "generator_code": generator_py or None,
             "constraints_json": constraints_json,
             "verification_notes": notes or ["All generated inputs failed constraint validation."],
+            "rejection_diagnostics": rejection_diagnostics,
         }
 
     # Step 2: Execute reference solution in sandbox (NEVER trust AI-provided outputs)
@@ -693,13 +709,25 @@ def verify_and_build_generated_tests(
             judge_offline = True
             notes.append("Judge worker offline; reference execution deferred and tests marked UNVERIFIED.")
 
-    # Step 3: Independent differential verification with brute_py on small inputs
+    # Step 3: Complexity-aware differential verification with brute_py + circuit breaker
     brute_results: Dict[int, Dict[str, Any]] = {}
     brute_verified = False
     disagreement_indices = set()
+    brute_domain: Dict[str, Any] = {}
+    if constraints_json:
+        try:
+            c_obj = json.loads(constraints_json)
+            if isinstance(c_obj, dict) and isinstance(c_obj.get("brute_domain"), dict):
+                brute_domain = c_obj["brute_domain"]
+        except Exception:
+            pass
 
     if brute_py and ref_results and not judge_offline:
-        small_indices = [i for i, item in enumerate(valid_inputs) if len(item["input_data"].encode("utf-8")) <= 4096]
+        b_hash = hashlib.sha256(brute_py.encode("utf-8")).hexdigest()[:16]
+        small_indices = [
+            i for i, item in enumerate(valid_inputs)
+            if is_brute_eligible(item["input_data"], brute_domain=brute_domain, brute_hash=b_hash)[0]
+        ]
         if small_indices:
             try:
                 brute_batch = [
@@ -710,7 +738,7 @@ def verify_and_build_generated_tests(
                     language="python3",
                     source_code=brute_py,
                     inputs=brute_batch,
-                    time_limit_ms=min(max(time_limit_ms, 1500), 4000),
+                    time_limit_ms=min(max(time_limit_ms, 1000), 2500),
                     memory_limit_mb=memory_limit_mb,
                     db=db,
                     respect_contestant_priority=False,
@@ -718,6 +746,8 @@ def verify_and_build_generated_tests(
                 if brute_res.get("verdict") != "CE":
                     for i, r in zip(small_indices, brute_res.get("test_results") or []):
                         brute_results[i] = r
+                        if r.get("verdict") in ("TLE", "MLE"):
+                            _trip_brute_breaker(b_hash, valid_inputs[i]["input_data"])
             except JudgeOfflineError:
                 judge_offline = True
                 notes.append("Judge worker offline during brute-force cross-check.")
@@ -908,7 +938,10 @@ def _build_initial_spec_prompt(statement_md: str, batch_size: int, custom_prompt
     extra = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     return f"""You are a competitive programming test engineering expert.
 Read the problem statement and return ONLY ONE valid JSON object with:
-1. "constraints": Compact JSON object of numeric constraints (optional keys: "array_first_token_is_count", "first_int_min", "first_int_max", "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64").
+1. "constraints": Compact JSON object with:
+   - "input_format": one of "single_value", "array", "multi_test", "multi_line_header", "matrix", "graph", "string", "custom".
+   - "brute_domain": {{"max_n": <int>, "max_val": <int>, "max_tokens": <int>, "complexity": "O(N)"}} defining the safe small-input domain where `brute_py` runs in <0.5s.
+   - Optional numeric bounds: "value_min", "value_max", "min_tokens", "max_tokens", "integers_only", "forbid_overflow_int64". ONLY set "array_first_token_is_count": true when `input_format == "array"` and the very first token is strictly the array length!
 2. "validator_py": Strict Python 3 code defining `validate(input_data: str) -> tuple[bool, str]` checking format, counts, and bounds.
 3. "solution_py": Optimal, fast Python 3 reference solution reading `sys.stdin` and writing `sys.stdout`.
 4. "brute_py": Independent simple brute-force Python 3 solution reading `sys.stdin` and writing `sys.stdout` for small inputs.
@@ -937,6 +970,47 @@ JSON SCHEMA:
     {{"input_data": "...", "is_sample": true, "sample_expected_output": "...", "category": "basic", "note": "Sample 1"}}
   ]
 }}
+"""
+
+
+def _build_repair_prompt(
+    statement_md: str,
+    *,
+    constraints_json: Optional[str],
+    validator_py: Optional[str],
+    generator_py: Optional[str],
+    diagnostics: List[Dict[str, Any]],
+) -> str:
+    diag_json = json.dumps(diagnostics[:5], ensure_ascii=False, indent=2)
+    return f"""You are repairing a test generation specification where generated candidates conflicted with the validator or constraints.
+Analyze the rejection diagnostics below and return ONLY ONE valid JSON object containing ONLY the repaired fields ("constraints", "validator_py", "generator_py") needed to fix the inconsistency.
+
+REJECTION DIAGNOSTICS:
+{diag_json}
+
+CURRENT CONSTRAINTS:
+{constraints_json or "{}"}
+
+CURRENT validator_py:
+```python
+{validator_py or ""}
+```
+
+CURRENT generator_py:
+```python
+{generator_py or ""}
+```
+
+CRITICAL RULES:
+- NEVER weaken valid problem constraints merely to accept invalid candidates.
+- Fix only the buggy component (e.g. if `array_first_token_is_count` was wrongly set on a multi-line header, remove it; if `generator_py` violated bounds, fix `generator_py`).
+- Keep `generate_case(category, seed)` deterministic and `validate(input_data)` accurate.
+- Return ONLY raw valid JSON.
+
+PROBLEM STATEMENT:
+---
+{statement_md.strip()}
+---
 """
 
 
@@ -969,9 +1043,123 @@ PROBLEM STATEMENT:
 """
 
 
-# ---------------------------------------------------------------------------
+_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
+
+
+def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
+    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
+    toks = (input_data or "").split()
+    max_val = 0
+    for tok in toks[:512]:
+        try:
+            v = abs(int(tok))
+            if v > max_val:
+                max_val = v
+        except ValueError:
+            pass
+    return len(toks), max_val
+
+
+def is_brute_eligible(
+    input_data: str,
+    *,
+    brute_domain: Optional[Dict[str, Any]] = None,
+    brute_hash: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
+
+    Prevents O(N) brute-force implementations from running on small-byte large-integer
+    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
+    """
+    toks, max_val = _parse_input_magnitude(input_data)
+    dom = brute_domain or {}
+    # Clamp AI-provided domain hints with independent safe upper bounds
+    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
+    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
+
+    if toks > safe_max_tokens:
+        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
+    if max_val > safe_max_val:
+        return False, f"max_val={max_val} > max_val={safe_max_val}"
+
+    if brute_hash:
+        with _cache_lock:
+            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if breaker is not None:
+            b_toks, b_val = breaker
+            if toks >= b_toks and max_val >= b_val:
+                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
+
+    return True, "eligible"
+
+
+def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
+    toks, max_val = _parse_input_magnitude(input_data)
+    with _cache_lock:
+        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if prev is None:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
+        else:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 # Persistent Job Creation, Adaptive Execution, Resume, Recovery & Publishing
-# ---------------------------------------------------------------------------
+_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
+
+
+def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
+    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
+    toks = (input_data or "").split()
+    max_val = 0
+    for tok in toks[:512]:
+        try:
+            v = abs(int(tok))
+            if v > max_val:
+                max_val = v
+        except ValueError:
+            pass
+    return len(toks), max_val
+
+
+def is_brute_eligible(
+    input_data: str,
+    *,
+    brute_domain: Optional[Dict[str, Any]] = None,
+    brute_hash: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
+
+    Prevents O(N) brute-force implementations from running on small-byte large-integer
+    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
+    """
+    toks, max_val = _parse_input_magnitude(input_data)
+    dom = brute_domain or {}
+    # Clamp AI-provided domain hints with independent safe upper bounds
+    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
+    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
+
+    if toks > safe_max_tokens:
+        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
+    if max_val > safe_max_val:
+        return False, f"max_val={max_val} > max_val={safe_max_val}"
+
+    if brute_hash:
+        with _cache_lock:
+            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if breaker is not None:
+            b_toks, b_val = breaker
+            if toks >= b_toks and max_val >= b_val:
+                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
+
+    return True, "eligible"
+
+
+def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
+    toks, max_val = _parse_input_magnitude(input_data)
+    with _cache_lock:
+        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if prev is None:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
+        else:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 def _safe_json(raw: Optional[str], default: Any) -> Any:
     if not raw:
         return default
@@ -1225,7 +1413,7 @@ def process_testgen_job(
         """Deduplicate, sandbox-verify, and append ONLY verified candidates to `staged`.
         Returns `(added_count, fatal_ref_error, judge_offline)`.
         """
-        nonlocal staged, seen_hashes, notes
+        nonlocal staged, seen_hashes, notes, last_rejection_diags
         job.generated_candidates_count += len(candidates)
         job.duplicate_count += int(bundle_meta.get("duplicates_in_bundle", 0))
 
@@ -1264,6 +1452,8 @@ def process_testgen_job(
         if v_res.get("brute_verified"):
             job.brute_verified = True
         notes.extend(v_res.get("verification_notes") or [])
+        if v_res.get("rejection_diagnostics"):
+            last_rejection_diags = v_res["rejection_diagnostics"]
 
         added = 0
         for t in v_res.get("tests") or []:
@@ -1323,7 +1513,53 @@ def process_testgen_job(
                 f"Verified {len(staged)}/{job.requested_count}. Generating {max(0, job.requested_count - len(staged))} additional valid test(s)...",
             )
 
-        # Step 2: Programmatic generator inside sandbox with local deterministic seed retries (0 extra AI calls!)
+        last_rejection_diags: List[Dict[str, Any]] = []
+        last_diag_sig: Optional[str] = None
+        repair_attempts = 0
+        max_repair_attempts = 2
+
+        def _try_targeted_repair(diags: List[Dict[str, Any]]) -> bool:
+            nonlocal repair_attempts, last_diag_sig
+            if not diags or repair_attempts >= max_repair_attempts:
+                return False
+            sig = hashlib.sha256(json.dumps(diags[:3], sort_keys=True).encode("utf-8")).hexdigest()[:16]
+            if sig == last_diag_sig:
+                notes.append("Identical rejection diagnostics repeated; stopping repair loop.")
+                return False
+            last_diag_sig = sig
+            repair_attempts += 1
+            _persist_progress(
+                "repairing_components",
+                f"Repairing inconsistent generator/validator (attempt {repair_attempts}/{max_repair_attempts})...",
+            )
+            raw_rep = _call_ai(
+                _build_repair_prompt(
+                    job.statement_md,
+                    constraints_json=job.constraints_json,
+                    validator_py=job.validator_code,
+                    generator_py=job.generator_code,
+                    diagnostics=diags,
+                )
+            )
+            job.batch_rounds_used += 1
+            if not raw_rep:
+                return False
+            rep = _parse_bundle_from_text(raw_rep)
+            changed = False
+            if rep.get("constraints_json"):
+                job.constraints_json = rep["constraints_json"]
+                changed = True
+            if rep.get("validator_py"):
+                job.validator_code = rep["validator_py"]
+                changed = True
+            if rep.get("generator_py"):
+                job.generator_code = rep["generator_py"]
+                changed = True
+            if changed:
+                db.commit()
+            return changed
+
+        # Step 2: Programmatic generator inside sandbox with local deterministic seed retries + targeted self-repair
         local_gen_round = 0
         while len(staged) < job.requested_count and job.generator_code and local_gen_round < 3:
             local_gen_round += 1
@@ -1355,6 +1591,8 @@ def process_testgen_job(
                 f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
             )
             if added_prog == 0:
+                if last_rejection_diags and _try_targeted_repair(last_rejection_diags):
+                    continue
                 break
 
         # Step 3: Adaptive LLM completion batches (5-10 tests per batch) until EXACT target reached
@@ -1687,9 +1925,123 @@ def queue_incomplete_problems_for_completion(
     }
 
 
-# ---------------------------------------------------------------------------
+_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
+
+
+def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
+    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
+    toks = (input_data or "").split()
+    max_val = 0
+    for tok in toks[:512]:
+        try:
+            v = abs(int(tok))
+            if v > max_val:
+                max_val = v
+        except ValueError:
+            pass
+    return len(toks), max_val
+
+
+def is_brute_eligible(
+    input_data: str,
+    *,
+    brute_domain: Optional[Dict[str, Any]] = None,
+    brute_hash: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
+
+    Prevents O(N) brute-force implementations from running on small-byte large-integer
+    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
+    """
+    toks, max_val = _parse_input_magnitude(input_data)
+    dom = brute_domain or {}
+    # Clamp AI-provided domain hints with independent safe upper bounds
+    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
+    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
+
+    if toks > safe_max_tokens:
+        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
+    if max_val > safe_max_val:
+        return False, f"max_val={max_val} > max_val={safe_max_val}"
+
+    if brute_hash:
+        with _cache_lock:
+            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if breaker is not None:
+            b_toks, b_val = breaker
+            if toks >= b_toks and max_val >= b_val:
+                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
+
+    return True, "eligible"
+
+
+def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
+    toks, max_val = _parse_input_magnitude(input_data)
+    with _cache_lock:
+        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if prev is None:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
+        else:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 # Synchronous Entrypoint (Backwards-Compatible + Enforces Exact Count!)
-# ---------------------------------------------------------------------------
+_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
+
+
+def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
+    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
+    toks = (input_data or "").split()
+    max_val = 0
+    for tok in toks[:512]:
+        try:
+            v = abs(int(tok))
+            if v > max_val:
+                max_val = v
+        except ValueError:
+            pass
+    return len(toks), max_val
+
+
+def is_brute_eligible(
+    input_data: str,
+    *,
+    brute_domain: Optional[Dict[str, Any]] = None,
+    brute_hash: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
+
+    Prevents O(N) brute-force implementations from running on small-byte large-integer
+    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
+    """
+    toks, max_val = _parse_input_magnitude(input_data)
+    dom = brute_domain or {}
+    # Clamp AI-provided domain hints with independent safe upper bounds
+    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
+    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
+
+    if toks > safe_max_tokens:
+        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
+    if max_val > safe_max_val:
+        return False, f"max_val={max_val} > max_val={safe_max_val}"
+
+    if brute_hash:
+        with _cache_lock:
+            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if breaker is not None:
+            b_toks, b_val = breaker
+            if toks >= b_toks and max_val >= b_val:
+                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
+
+    return True, "eligible"
+
+
+def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
+    toks, max_val = _parse_input_magnitude(input_data)
+    with _cache_lock:
+        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
+        if prev is None:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
+        else:
+            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 def generate_verified_tests_with_ai(
     statement_md: str,
     count: Optional[int] = None,
