@@ -468,6 +468,54 @@ def test_targeted_ai_self_repair_fixes_conflicting_generator():
 
 
 # ---------------------------------------------------------------------------
+# 16. Phase 3: Persistent VerifiedGeneratorRegistry & 0-AI warm-cache reuse
+# ---------------------------------------------------------------------------
+def test_registry_lifecycle_warm_cache_zero_ai_and_invalidation():
+    from app.models import VerifiedGeneratorRegistry
+    from app.testgen_service import lookup_verified_generator
+
+    gen_py = """
+def generate_case(category, seed):
+    return f"{seed * 11 + 2} {seed * 5 + 3}"
+"""
+    db = SessionLocal()
+    try:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
+
+        # 1) Cold-cache run: completes 40/40 and promotes generator to VerifiedGeneratorRegistry
+        with _mock_sandbox():
+            cold_res = generate_verified_tests_with_ai(
+                SUM_STATEMENT,
+                db=db,
+                ai_caller=lambda _p: _spec_json(initial_tests=[_make_pair(0, is_sample=True)], generator_py=gen_py),
+            )
+        assert cold_res["status"] == "completed"
+        assert cold_res["verified_count"] == 40
+
+        reg = lookup_verified_generator(db, SUM_STATEMENT)
+        assert reg is not None
+        assert reg.is_verified is True
+
+        # 2) Warm-cache run: AI is mocked to RAISE if called -> must succeed with 0 AI calls!
+        def forbid_ai(_prompt, **_kw):
+            raise AssertionError("AI must NOT be called on a valid warm-cache registry hit!")
+
+        with _mock_sandbox(), patch("app.testgen_service._invoke_ai_text", side_effect=forbid_ai):
+            warm_job = create_or_get_testgen_job(db, statement_md=SUM_STATEMENT, count=40)
+            warm_res = process_testgen_job(db, warm_job.id)
+        assert warm_res["status"] == "completed"
+        assert warm_res["verified_count"] == 40
+
+        # 3) Statement modification invalidates incompatible registry entry
+        assert lookup_verified_generator(db, SUM_STATEMENT + "\n<!-- changed -->") is None
+    finally:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # 5. Scenario: AI returns >40 tests (52) -> selects exact 40 preserving coverage
 # ---------------------------------------------------------------------------
 def test_ai_returns_more_than_40_selects_exact_40_preserving_coverage():
@@ -922,4 +970,52 @@ def test_targeted_ai_self_repair_fixes_conflicting_generator():
         assert res["verified_count"] == 40
         assert calls["n"] == 2  # 1 initial + 1 targeted repair
     finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 16. Phase 3: Persistent VerifiedGeneratorRegistry & 0-AI warm-cache reuse
+# ---------------------------------------------------------------------------
+def test_registry_lifecycle_warm_cache_zero_ai_and_invalidation():
+    from app.models import VerifiedGeneratorRegistry
+    from app.testgen_service import lookup_verified_generator
+
+    gen_py = """
+def generate_case(category, seed):
+    return f"{seed * 11 + 2} {seed * 5 + 3}"
+"""
+    db = SessionLocal()
+    try:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
+
+        # 1) Cold-cache run: completes 40/40 and promotes generator to VerifiedGeneratorRegistry
+        with _mock_sandbox():
+            cold_res = generate_verified_tests_with_ai(
+                SUM_STATEMENT,
+                db=db,
+                ai_caller=lambda _p: _spec_json(initial_tests=[_make_pair(0, is_sample=True)], generator_py=gen_py),
+            )
+        assert cold_res["status"] == "completed"
+        assert cold_res["verified_count"] == 40
+
+        reg = lookup_verified_generator(db, SUM_STATEMENT)
+        assert reg is not None
+        assert reg.is_verified is True
+
+        # 2) Warm-cache run: AI is mocked to RAISE if called -> must succeed with 0 AI calls!
+        def forbid_ai(_prompt, **_kw):
+            raise AssertionError("AI must NOT be called on a valid warm-cache registry hit!")
+
+        with _mock_sandbox(), patch("app.testgen_service._invoke_ai_text", side_effect=forbid_ai):
+            warm_job = create_or_get_testgen_job(db, statement_md=SUM_STATEMENT, count=40)
+            warm_res = process_testgen_job(db, warm_job.id)
+        assert warm_res["status"] == "completed"
+        assert warm_res["verified_count"] == 40
+
+        # 3) Statement modification invalidates incompatible registry entry
+        assert lookup_verified_generator(db, SUM_STATEMENT + "\n<!-- changed -->") is None
+    finally:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
         db.close()

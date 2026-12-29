@@ -1584,6 +1584,18 @@ def process_testgen_job(
         return added, bool(v_res.get("fatal_reference_error")), bool(v_res.get("judge_offline"))
 
     try:
+        # Step 0: Persistent Verified Generator Registry lookup (0 AI requests on cache hit!)
+        if not job.reference_solution_code:
+            reg = lookup_verified_generator(db, job.statement_md)
+            if reg is not None:
+                job.constraints_json = reg.constraints_json
+                job.validator_code = reg.validator_code
+                job.reference_solution_code = reg.reference_solution_code
+                job.brute_solution_code = reg.brute_solution_code
+                job.generator_code = reg.generator_code
+                notes.append(f"Registry cache hit (v{reg.version}, policy={reg.policy_version}): generating locally with 0 AI calls.")
+                _persist_progress("programmatic_gen", f"Verified generator cache hit (v{reg.version}). Generating locally...")
+
         # Step 1: Initial spec extraction + first batch (5-10 tests) if reference solution not yet extracted
         if not job.reference_solution_code:
             init_batch = min(max(TESTGEN_BATCH_SIZE_MIN, min(job.requested_count, 8)), TESTGEN_BATCH_SIZE_MAX)
@@ -1787,6 +1799,8 @@ def process_testgen_job(
             # Final invariant verification: EXACT count AND every test VERIFIED
             assert len(staged) == job.requested_count
             assert all(t.get("integrity_status") == "VERIFIED" for t in staged)
+            if job.brute_verified or any(t.get("is_sample") for t in staged):
+                promote_verified_generator(db, job, staged)
             job.error_message = None
             job.finished_at = datetime.utcnow()
             _persist_progress(
