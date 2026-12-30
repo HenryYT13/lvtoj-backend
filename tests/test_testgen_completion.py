@@ -218,14 +218,19 @@ def _spec_json(*, initial_tests=None, ref_py=REF_SUM_PY, brute_py=BRUTE_SUM_PY, 
 
 @pytest.fixture(autouse=True)
 def _clean_testgen_jobs_after_test():
-    """Ensure no leftover pending TestGenerationJob leaks into other test modules."""
+    """Remove only jobs created by this test, in the isolated test database."""
+    from app import config
+
+    assert config.TEST_MODE, "Refusing job cleanup outside isolated pytest"
+    with SessionLocal() as db:
+        previous_ids = set(db.scalars(select(TestGenerationJob.id)).all())
     yield
-    db = SessionLocal()
-    try:
-        db.execute(delete(TestGenerationJob))
+    with SessionLocal() as db:
+        stmt = delete(TestGenerationJob)
+        if previous_ids:
+            stmt = stmt.where(TestGenerationJob.id.not_in(previous_ids))
+        db.execute(stmt)
         db.commit()
-    finally:
-        db.close()
 
 
 @contextmanager
@@ -821,8 +826,14 @@ def test_explicit_admin_override_and_incomplete_audit():
             )
             assert inc_job is not None
             assert inc_job.requested_count == 40
-            assert inc_job.verified_count == 5
-            assert inc_job.remaining_count == 35
+            # These are candidates only; the new pipeline rechecks them before counting.
+            assert inc_job.verified_count == 0
+            assert inc_job.remaining_count == 40
+            pending = json.loads(inc_job.staged_tests_json)
+            assert len(pending) == 5
+            assert all(t["integrity_status"] == "UNVERIFIED" for t in pending)
+            assert {t["input_data"] for t in pending} == {t.input_data for t in p_inc.test_cases}
+            assert len(p_inc.test_cases) == 5
         finally:
             db.delete(p_inc)
             db.delete(p_custom)
