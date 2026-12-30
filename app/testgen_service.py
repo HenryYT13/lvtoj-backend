@@ -17,6 +17,7 @@ Architecture:
 
 from datetime import datetime, timedelta
 import hashlib
+import html
 import json
 import os
 import re
@@ -74,7 +75,7 @@ _SPEC_CACHE: Dict[str, Dict[str, Any]] = {}
 _VALIDATION_CACHE: Dict[Tuple[str, str], Tuple[bool, str]] = {}
 _MAX_SPEC_CACHE = 64
 _MAX_VALIDATION_CACHE = 2048
-POLICY_VERSION = "v3.0"
+POLICY_VERSION = "v3.1"
 _PROVIDER_METRICS: Dict[str, Dict[str, Any]] = {}  # key -> {calls, successes, failures, total_ms, cooldown_until}
 
 
@@ -102,6 +103,12 @@ def _is_provider_cooled_down(key: str) -> bool:
         return time.time() < m.get("cooldown_until", 0.0)
 
 
+def _verification_key(job: TestGenerationJob) -> str:
+    parts = [POLICY_VERSION, job.statement_md or "", job.constraints_json or "",
+             job.validator_code or "", job.reference_solution_code or "", job.brute_solution_code or ""]
+    return "testgen-evidence:" + hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
 def lookup_verified_generator(db: Session, statement_md: str) -> Optional[VerifiedGeneratorRegistry]:
     """Look up a persistent, verified generator for `statement_md` matching `POLICY_VERSION`."""
     cleaned = strip_student_pii(statement_md or "")
@@ -125,6 +132,8 @@ def promote_verified_generator(
     if (
         not job.generator_code
         or not job.reference_solution_code
+        or not job.brute_solution_code
+        or not job.brute_verified
         or len(staged) != job.requested_count
         or not all(t.get("integrity_status") == "VERIFIED" for t in staged)
     ):
@@ -522,12 +531,10 @@ def _run_programmatic_generator_in_sandbox(
         return []
 
     plan: List[Tuple[str, int, Optional[int]]] = []
-    sub_ids = [int(s.get("id", idx + 1)) for idx, s in enumerate(subtasks or [])] or [None]
     gen_count = min(max(needed + 4, 8), 48)
     for idx in range(gen_count):
         cat = TEST_CATEGORIES[idx % len(TEST_CATEGORIES)]
-        sub = sub_ids[idx % len(sub_ids)]
-        plan.append((cat, seed_offset + idx, sub))
+        plan.append((cat, seed_offset + idx, None))
 
     runner_code = (
         f"{generator_py}\n\n"
@@ -543,38 +550,45 @@ def _run_programmatic_generator_in_sandbox(
         "        pass\n"
         "print(_json.dumps(_out, ensure_ascii=False))\n"
     )
-    try:
-        res = call_judge_http(
-            "/run",
-            {
-                "language": "python3",
-                "source_code": runner_code,
-                "stdin": json.dumps(plan),
-                "time_limit_ms": 4000,
-                "memory_limit_mb": 256,
-            },
-            timeout=20,
-            db=db,
-        )
-        if res.get("status") != "OK" or not (res.get("stdout") or "").strip():
+    split_budget = 15
+    def run_plan(part):
+        nonlocal split_budget
+        if split_budget <= 0:
             return []
-        parsed = json.loads(res["stdout"])
-        if not isinstance(parsed, list):
+        split_budget -= 1
+        try:
+            res = call_judge_http(
+                "/run",
+                {"language": "python3", "source_code": runner_code,
+                 "stdin": json.dumps(part), "time_limit_ms": 4000, "memory_limit_mb": 256},
+                timeout=20, db=db,
+            )
+            if res.get("status") == "OK":
+                parsed = json.loads(res.get("stdout") or "")
+                if isinstance(parsed, list):
+                    return parsed
+        except (ValueError, RuntimeError, urllib.error.URLError):
+            pass
+        except Exception:
+            # Existing sandbox client may raise HTTPException; do not crash the worker.
             return []
-        out: List[Dict[str, Any]] = []
-        for item in parsed:
-            if isinstance(item, dict) and str(item.get("input_data", "")).strip():
-                out.append({
-                    "input_data": str(item["input_data"]).replace("\r\n", "\n").strip(),
-                    "sample_hint_output": "",
-                    "is_sample": False,
-                    "note": str(item.get("note", "")),
-                    "category": str(item.get("category", "random")),
-                    "subtask": item.get("subtask"),
-                })
-        return out
-    except Exception:
+        if len(part) > 1:
+            mid = len(part) // 2
+            return run_plan(part[:mid]) + run_plan(part[mid:])
         return []
+
+    out = []
+    for item in run_plan(plan):
+        if isinstance(item, dict) and str(item.get("input_data", "")).strip():
+            out.append({
+                "input_data": str(item["input_data"]).replace("\r\n", "\n").strip(),
+                "sample_hint_output": "",
+                "is_sample": False,
+                "note": str(item.get("note", "")),
+                "category": str(item.get("category", "random")),
+                "subtask": item.get("subtask"),
+            })
+    return out
 
 
 def _validate_inputs_batch_in_sandbox(
@@ -676,6 +690,7 @@ def verify_and_build_generated_tests(
     memory_limit_mb: int = 256,
     db: Optional[Session] = None,
     enforce_exact_count: bool = False,
+    prior_brute_verified: bool = False,
 ) -> Dict[str, Any]:
     """Execute the deterministic sandbox verification pipeline on a candidate test bundle.
 
@@ -826,11 +841,17 @@ def verify_and_build_generated_tests(
             judge_offline = True
             notes.append("Judge worker offline; reference execution deferred and tests marked UNVERIFIED.")
 
+    if ref_results and not any(r.get("verdict") not in ("TLE", "MLE", "RTE", "CE") for r in ref_results.values()):
+        fatal_ref_error = True
+        notes.append("Reference failed to execute on every valid input; repair required.")
+
     # Step 3: Complexity-aware differential verification with brute_py + circuit breaker
     brute_results: Dict[int, Dict[str, Any]] = {}
     brute_verified = False
     disagreement_indices = set()
     brute_domain: Dict[str, Any] = {}
+    small_indices: List[int] = []
+    agreed_indices = set()
     if constraints_json:
         try:
             c_obj = json.loads(constraints_json)
@@ -881,11 +902,13 @@ def verify_and_build_generated_tests(
             compared += 1
             if compare_outputs_exact(rr.get("output", ""), br.get("output", "")):
                 agreed += 1
+                agreed_indices.add(i)
             else:
                 disagreement_indices.add(i)
                 notes.append(
                     f"Reference vs brute-force disagreement on input #{i + 1}: "
-                    f"ref={normalize_text(rr.get('output'))!r} vs brute={normalize_text(br.get('output'))!r}"
+                    f"ref={normalize_text(rr.get('output'))[:200]!r} vs brute={normalize_text(br.get('output'))[:200]!r}; "
+                    f"input={valid_inputs[i]['input_data'][:500]!r}"
                 )
         if compared > 0 and agreed == compared:
             brute_verified = True
@@ -914,7 +937,8 @@ def verify_and_build_generated_tests(
         and not disagreement_indices
         and not sample_mismatch
         and not fatal_ref_error
-        and (brute_verified or not brute_py)
+        and (brute_verified or prior_brute_verified)
+        and bool(brute_py)
     )
 
     for i, item in enumerate(valid_inputs):
@@ -928,15 +952,17 @@ def verify_and_build_generated_tests(
             if i in disagreement_indices:
                 t_status = "UNVERIFIED"
                 t_detail = "Reference and brute-force disagreed; requires admin review"
-            elif verified_all:
+            elif verified_all and (i in agreed_indices or i not in small_indices):
                 t_status = "VERIFIED"
-                t_detail = "Verified by sandboxed reference + brute-force" if brute_verified else "Verified by sandboxed reference execution"
+                t_detail = ("Verified by sandboxed reference + brute-force" if i in agreed_indices
+                            else "Reference output; solver pair independently cross-checked on eligible inputs (brute outside safe domain)")
             else:
                 t_status = "UNVERIFIED"
                 t_detail = "Verification incomplete; requires admin review"
             final_tests.append({
                 "input_data": item["input_data"],
                 "expected_output": computed_out,
+                "sample_hint_output": item.get("sample_hint_output", ""),
                 "is_sample": bool(item.get("is_sample", False)),
                 "note": item.get("note", ""),
                 "category": item.get("category", "random"),
@@ -959,9 +985,6 @@ def verify_and_build_generated_tests(
             else:
                 rejected_count += 1
                 notes.append(f"Rejected input #{i + 1}: reference execution failed ({rr.get('verdict') if rr else 'NO_RESULT'}).")
-
-    if final_tests and not any(t["is_sample"] for t in final_tests):
-        final_tests[0]["is_sample"] = True
 
     verified_only_cnt = sum(1 for t in final_tests if t["integrity_status"] == "VERIFIED")
     all_verified = bool(final_tests) and verified_only_cnt == len(final_tests)
@@ -986,6 +1009,7 @@ def verify_and_build_generated_tests(
         "generator_code": generator_py or None,
         "constraints_json": constraints_json,
         "verification_notes": notes,
+        "rejection_diagnostics": rejection_diagnostics,
     }
 
 
@@ -1051,6 +1075,34 @@ def select_exact_coverage_tests(
     return selected[:target_count]
 
 
+def _statement_table_samples(statement_md: str) -> List[Dict[str, Any]]:
+    """Extract explicit Markdown input/output example tables (not model guesses)."""
+    found = []
+    in_table = False
+    for line in statement_md.splitlines():
+        if not line.strip().startswith("|"):
+            in_table = False
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            in_table = False
+            continue
+        a, b = (c.lower().strip("` ") for c in cells[:2])
+        if (("input" in a or ".inp" in a or "dữ liệu vào" in a)
+                and ("output" in b or ".out" in b or "kết quả" in b or "dữ liệu ra" in b)):
+            in_table = True
+            continue
+        if not in_table or all(re.fullmatch(r"[: -]+", c or "-") for c in cells[:2]):
+            continue
+        def clean(cell):
+            return html.unescape(re.sub(r"<br\s*/?>", "\n", cell, flags=re.I)).strip().strip("`").strip()
+        inp, expected = map(clean, cells[:2])
+        if inp and expected:
+            found.append({"input_data": inp, "sample_hint_output": expected,
+                          "note": "Statement table sample", "category": "basic", "is_sample": True})
+    return found
+
+
 def _build_initial_spec_prompt(statement_md: str, batch_size: int, custom_prompt: Optional[str]) -> str:
     extra = f"\nSPECIAL USER INSTRUCTION: {custom_prompt.strip()}" if custom_prompt and custom_prompt.strip() else ""
     return f"""You are a competitive programming test engineering expert.
@@ -1069,6 +1121,9 @@ CRITICAL RULES:
 - Return ONLY raw valid JSON without prose or markdown fences.
 - Do NOT output 40 large arrays in JSON — put the generation logic in `generator_py`!
 - Never duplicate test inputs or violate constraints.
+- Every category must vary with seed, including boundary/special. Do not return fixed literals for all seeds.
+- Include at least three distinct small valid inputs that the independent brute solver can execute, and copy stated examples exactly.
+- Large cases must exercise genuine problem limits, not merely carry a max_constraint label. Avoid producing huge literal JSON in the initial response.
 - DO NOT invent expected_output for non-sample tests — the sandbox executes `solution_py`.{extra}
 
 PROBLEM STATEMENT:
@@ -1254,64 +1309,6 @@ def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
         else:
             _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 # Persistent Job Creation, Adaptive Execution, Resume, Recovery & Publishing
-_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
-
-
-def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
-    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
-    toks = (input_data or "").split()
-    max_val = 0
-    for tok in toks[:512]:
-        try:
-            v = abs(int(tok))
-            if v > max_val:
-                max_val = v
-        except ValueError:
-            pass
-    return len(toks), max_val
-
-
-def is_brute_eligible(
-    input_data: str,
-    *,
-    brute_domain: Optional[Dict[str, Any]] = None,
-    brute_hash: Optional[str] = None,
-) -> Tuple[bool, str]:
-    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
-
-    Prevents O(N) brute-force implementations from running on small-byte large-integer
-    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
-    """
-    toks, max_val = _parse_input_magnitude(input_data)
-    dom = brute_domain or {}
-    # Clamp AI-provided domain hints with independent safe upper bounds
-    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
-    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
-
-    if toks > safe_max_tokens:
-        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
-    if max_val > safe_max_val:
-        return False, f"max_val={max_val} > max_val={safe_max_val}"
-
-    if brute_hash:
-        with _cache_lock:
-            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if breaker is not None:
-            b_toks, b_val = breaker
-            if toks >= b_toks and max_val >= b_val:
-                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
-
-    return True, "eligible"
-
-
-def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
-    toks, max_val = _parse_input_magnitude(input_data)
-    with _cache_lock:
-        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if prev is None:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
-        else:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 def _safe_json(raw: Optional[str], default: Any) -> Any:
     if not raw:
         return default
@@ -1322,7 +1319,7 @@ def _safe_json(raw: Optional[str], default: Any) -> Any:
 
 
 def serialize_testgen_job(job: TestGenerationJob, *, include_tests: bool = True) -> Dict[str, Any]:
-    staged = _safe_json(job.staged_tests_json, [])
+    staged = [t for t in _safe_json(job.staged_tests_json, []) if t.get("integrity_status") == "VERIFIED"]
     notes = _safe_json(job.notes_json, [])
     subtasks = _safe_json(job.subtasks_json, [])
     is_success = job.status == "completed" and len(staged) == job.requested_count and all(
@@ -1387,7 +1384,7 @@ def create_or_get_testgen_job(
 
     req_count, explicit_override = resolve_requested_test_count(count, custom_prompt)
     stmt_hash = hashlib.sha256(cleaned_md.encode("utf-8")).hexdigest()[:16]
-    dedupe_key = f"p{problem_id}:{req_count}" if problem_id else f"draft:{stmt_hash}:{req_count}"
+    dedupe_key = f"p{problem_id}:{stmt_hash}:{req_count}" if problem_id else f"draft:{stmt_hash}:{req_count}"
 
     existing = db.scalar(
         select(TestGenerationJob).where(
@@ -1434,11 +1431,11 @@ def create_or_get_testgen_job(
                     "input_data": tc.input_data,
                     "expected_output": tc.expected_output,
                     "is_sample": bool(tc.is_sample),
-                    "note": "Existing verified test",
+                    "note": "Existing test awaiting re-verification",
                     "category": "basic" if tc.is_sample else "random",
                     "subtask": tc.subtask,
-                    "integrity_status": "VERIFIED",
-                    "validation_detail": "Preserved existing valid test",
+                    "integrity_status": "UNVERIFIED",
+                    "validation_detail": "Existing input must be validated and its output recomputed",
                 })
 
     subtasks = parse_subtasks_from_statement(cleaned_md)
@@ -1452,8 +1449,8 @@ def create_or_get_testgen_job(
         requested_count=req_count,
         explicit_override=explicit_override,
         preserve_existing_tests=preserve_existing_tests,
-        verified_count=len(initial_staged),
-        remaining_count=max(0, req_count - len(initial_staged)),
+        verified_count=0,
+        remaining_count=req_count,
         max_batch_rounds=max_batch_rounds or TESTGEN_MAX_BATCH_ROUNDS,
         max_attempts=TESTGEN_MAX_ATTEMPTS,
         statement_md=cleaned_md,
@@ -1464,7 +1461,7 @@ def create_or_get_testgen_job(
         brute_solution_code=init_brute,
         subtasks_json=json.dumps(subtasks, ensure_ascii=False),
         staged_tests_json=json.dumps(initial_staged, ensure_ascii=False),
-        seen_hashes_json=json.dumps(initial_hashes),
+        seen_hashes_json=json.dumps([]),
         notes_json=json.dumps([]),
         requested_by=requested_by,
         created_at=now,
@@ -1537,9 +1534,23 @@ def process_testgen_job(
     job.updated_at = now
     db.commit()
 
-    staged: List[Dict[str, Any]] = _safe_json(job.staged_tests_json, [])
-    seen_hashes: set[str] = set(_safe_json(job.seen_hashes_json, []))
+    saved = _safe_json(job.staged_tests_json, [])
     notes: List[str] = _safe_json(job.notes_json, [])
+    evidence_key = _verification_key(job)
+    # Old jobs (including preserved, merely labelled VERIFIED tests) must be rechecked.
+    trusted = bool(job.brute_verified and evidence_key in notes)
+    job.brute_verified = trusted
+    staged = [t for t in saved if trusted and t.get("integrity_status") == "VERIFIED"]
+    pending = [t for t in saved if t not in staged]
+    seen_hashes: set[str] = {_input_hash(t["input_data"]) for t in staged}
+    last_rejection_diags: List[Dict[str, Any]] = []
+    official_samples = _statement_table_samples(job.statement_md)
+    official_by_input = {_input_hash(t["input_data"]): t for t in official_samples}
+    for t in official_samples:
+        key = _input_hash(t["input_data"])
+        if not any(_input_hash(old["input_data"]) == key and compare_outputs_exact(
+                t["sample_hint_output"], old.get("expected_output", "")) for old in staged):
+            pending.append(t)
     subtasks: List[Dict[str, Any]] = _safe_json(job.subtasks_json, []) or parse_subtasks_from_statement(job.statement_md)
 
     def _persist_progress(phase: str, msg: str, status_override: Optional[str] = None) -> None:
@@ -1547,9 +1558,14 @@ def process_testgen_job(
         job.status_message = msg
         job.verified_count = len(staged)
         job.remaining_count = max(0, job.requested_count - len(staged))
-        job.staged_tests_json = json.dumps(staged, ensure_ascii=False)
+        job.staged_tests_json = json.dumps(staged + [
+            {**t, "integrity_status": "UNVERIFIED"} for t in pending
+        ], ensure_ascii=False)
         job.seen_hashes_json = json.dumps(sorted(seen_hashes))
-        job.notes_json = json.dumps(notes[-80:], ensure_ascii=False)
+        tail = [str(n) for n in notes if not str(n).startswith("testgen-evidence:")][-79:]
+        if job.brute_verified:
+            tail.append(_verification_key(job))
+        job.notes_json = json.dumps(tail, ensure_ascii=False)
         job.subtasks_json = json.dumps(subtasks, ensure_ascii=False)
         if status_override:
             job.status = status_override
@@ -1580,7 +1596,7 @@ def process_testgen_job(
                 job.duplicate_count += 1
                 continue
             seen_hashes.add(ih)
-            fresh.append({**item, "input_data": inp})
+            fresh.append({**item, "input_data": inp, **official_by_input.get(ih, {})})
 
         if not fresh:
             return 0, False, False
@@ -1598,10 +1614,22 @@ def process_testgen_job(
             count=max(len(fresh), job.requested_count),
             db=db,
             enforce_exact_count=False,
+            prior_brute_verified=bool(job.brute_verified),
         )
+        if v_res.get("judge_offline"):
+            # Persist newly supplied candidates for a bounded retry without another LLM call.
+            pending_hashes = {_input_hash(t["input_data"]) for t in pending}
+            pending.extend({**t, "integrity_status": "UNVERIFIED"} for t in fresh
+                           if _input_hash(t["input_data"]) not in pending_hashes)
+            for item in fresh:
+                seen_hashes.discard(_input_hash(item["input_data"]))
         job.rejected_count += int(v_res.get("rejected_count", 0))
         job.duplicate_count += int(v_res.get("duplicate_count", 0))
-        if v_res.get("brute_verified"):
+        if v_res.get("fatal_reference_error"):
+            job.brute_verified = False
+            pending.extend(staged)
+            staged.clear()
+        elif v_res.get("brute_verified"):
             job.brute_verified = True
         notes.extend(v_res.get("verification_notes") or [])
         if v_res.get("rejection_diagnostics"):
@@ -1613,7 +1641,8 @@ def process_testgen_job(
                 staged.append(t)
                 added += 1
             else:
-                # Unverified/rejected tests NEVER count toward requested total
+                # Allow retry after independent evidence or a repaired component becomes available.
+                seen_hashes.discard(_input_hash(t["input_data"]))
                 if not v_res.get("judge_offline"):
                     job.rejected_count += 1
         return added, bool(v_res.get("fatal_reference_error")), bool(v_res.get("judge_offline"))
@@ -1650,6 +1679,7 @@ def process_testgen_job(
             job.brute_solution_code = rep["brute_py"]
             changed = True
         if changed:
+            job.brute_verified = False
             db.commit()
             if staged:
                 prev_inputs = [
@@ -1662,10 +1692,11 @@ def process_testgen_job(
                     }
                     for t in staged
                 ]
+                pending.extend(prev_inputs)
                 staged.clear()
-                seen_hashes.clear()
-                notes.append("Revalidating previously staged tests against repaired reference/brute-force solution.")
-                _ingest_candidates(prev_inputs, {})
+            seen_hashes.clear()
+            notes.append("Revalidating previously staged tests against repaired reference/brute-force solution.")
+            _persist_progress("repairing_components", "Rechecking tests against repaired solutions.")
         return changed
 
     try:
@@ -1678,11 +1709,19 @@ def process_testgen_job(
                 job.reference_solution_code = reg.reference_solution_code
                 job.brute_solution_code = reg.brute_solution_code
                 job.generator_code = reg.generator_code
+                job.brute_verified = bool(_safe_json(reg.verification_evidence_json, {}).get("brute_verified"))
                 notes.append(f"Registry cache hit (v{reg.version}, policy={reg.policy_version}): generating locally with 0 AI calls.")
                 _persist_progress("programmatic_gen", f"Verified generator cache hit (v{reg.version}). Generating locally...")
 
         # Step 1: Initial spec extraction + first batch (5-10 tests) if reference solution not yet extracted
-        if not job.reference_solution_code:
+        if not job.reference_solution_code or not job.brute_solution_code or (
+            job.preserve_existing_tests and not job.generator_code and job.batch_rounds_used == 0
+        ):
+            job.brute_verified = False
+            if staged:
+                pending.extend(staged)
+                staged.clear()
+                seen_hashes.clear()
             init_batch = min(max(TESTGEN_BATCH_SIZE_MIN, min(job.requested_count, 8)), TESTGEN_BATCH_SIZE_MAX)
             _persist_progress("extracting_spec", f"Extracting constraints, validator, reference solution & initial {init_batch} tests...")
             raw_spec = _call_ai(_build_initial_spec_prompt(job.statement_md, init_batch, job.custom_prompt))
@@ -1721,6 +1760,8 @@ def process_testgen_job(
                     _, fatal_ref, judge_off = _ingest_candidates(parsed.get("inputs") or [], parsed)
                 if fatal_ref:
                     job.error_message = diag_note
+                    pending.extend(staged)
+                    staged.clear()
                     _persist_progress("failed", job.error_message, status_override="failed")
                     job.finished_at = datetime.utcnow()
                     db.commit()
@@ -1733,7 +1774,33 @@ def process_testgen_job(
                 f"Verified {len(staged)}/{job.requested_count}. Generating {max(0, job.requested_count - len(staged))} additional valid test(s)...",
             )
 
-        last_rejection_diags: List[Dict[str, Any]] = []
+        def _recheck_pending():
+            # Limit batches and check smaller inputs first for differential evidence.
+            pending.sort(key=lambda t: len(t.get("input_data", "")))
+            deferred = []
+            while pending:
+                part = pending[:max(1, min(20, job.requested_count))]
+                inputs = [{**t, "sample_hint_output": t.get("sample_hint_output", "")} for t in part]
+                _, fatal, offline = _ingest_candidates(inputs, {})
+                if offline:
+                    raise JudgeOfflineError("Judge unavailable while rechecking previous tests")
+                if fatal:
+                    if _try_solution_repair("; ".join(notes[-3:])):
+                        for t in part:
+                            seen_hashes.discard(_input_hash(t["input_data"]))
+                        continue
+                    pending.extend(staged)
+                    staged.clear()
+                    raise RuntimeError("Previous tests disagree with current solutions; cannot certify")
+                del pending[:len(part)]
+                if not job.brute_verified:
+                    deferred.extend(part)
+                    for t in part:
+                        seen_hashes.discard(_input_hash(t["input_data"]))
+            pending.extend(deferred)
+            _persist_progress("validating_batch", f"Rechecked prior tests: {len(staged)} verified.")
+
+        _recheck_pending()
         last_diag_sig: Optional[str] = None
         repair_attempts = 0
         max_repair_attempts = 2
@@ -1765,6 +1832,7 @@ def process_testgen_job(
             if not raw_rep:
                 return False
             rep = _parse_bundle_from_text(raw_rep)
+            old_key = _verification_key(job)
             changed = False
             if rep.get("constraints_json"):
                 job.constraints_json = rep["constraints_json"]
@@ -1776,12 +1844,19 @@ def process_testgen_job(
                 job.generator_code = rep["generator_py"]
                 changed = True
             if changed:
-                db.commit()
+                if old_key != _verification_key(job):
+                    job.brute_verified = False
+                    pending.extend(staged)
+                    staged.clear()
+                seen_hashes.clear()
+                seen_hashes.update(_input_hash(t["input_data"]) for t in staged)
+                _persist_progress("repairing_components", "Rechecking after generator/validator repair.")
+                _recheck_pending()
             return changed
 
         # Step 2: Programmatic generator inside sandbox with local deterministic seed retries + targeted self-repair
         local_gen_round = 0
-        while len(staged) < job.requested_count and job.generator_code and local_gen_round < 5:
+        while len(staged) < job.requested_count and job.generator_code and local_gen_round < 9:
             local_gen_round += 1
             needed = job.requested_count - len(staged)
             _persist_progress(
@@ -1796,7 +1871,9 @@ def process_testgen_job(
                 db=db,
             )
             if not prog_candidates:
-                break
+                if local_gen_round >= 3:
+                    _try_targeted_repair([{"stage": "generator", "reason": "Generator returned no usable inputs; check sandbox output size and implementation."}])
+                continue
             added_prog, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
             if fatal_ref:
                 diag_note = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
@@ -1806,6 +1883,8 @@ def process_testgen_job(
                     added_prog, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
                 if fatal_ref:
                     job.error_message = diag_note
+                    pending.extend(staged)
+                    staged.clear()
                     _persist_progress("failed", job.error_message, status_override="failed")
                     job.finished_at = datetime.utcnow()
                     db.commit()
@@ -1816,10 +1895,11 @@ def process_testgen_job(
                 "generating_batch",
                 f"Verified {len(staged)}/{job.requested_count}. Remaining: {max(0, job.requested_count - len(staged))}.",
             )
-            if added_prog == 0:
-                if last_rejection_diags and _try_targeted_repair(last_rejection_diags):
-                    continue
-                break
+            _recheck_pending()
+            if added_prog == 0 and local_gen_round >= 3:
+                _try_targeted_repair(last_rejection_diags or [{
+                    "stage": "generator", "reason": "Repeated duplicate inputs across different seeds; broaden deterministic seed-dependent diversity."
+                }])
 
         # Step 3: Adaptive LLM completion batches (5-10 tests per batch) until EXACT target reached
         consecutive_empty_batches = 0
@@ -1838,7 +1918,10 @@ def process_testgen_job(
                 if c in cat_counts:
                     cat_counts[c] += 1
             missing_cats = [c for c, cnt in sorted(cat_counts.items(), key=lambda kv: kv[1])[:3]]
-            existing_notes = [str(t.get("note") or t.get("category") or "") for t in staged]
+            existing_notes = [
+                f"{t.get('note') or t.get('category') or ''}: {t.get('input_data', '')[:150]}"
+                for t in staged
+            ]
 
             _persist_progress(
                 "generating_batch",
@@ -1864,14 +1947,21 @@ def process_testgen_job(
                 notes.append(f"Batch #{job.batch_rounds_used} response truncated; recovered valid items and continuing.")
 
             added, fatal_ref, judge_off = _ingest_candidates(parsed_b.get("inputs") or [], parsed_b)
+            if fatal_ref and _try_solution_repair("; ".join(notes[-3:])):
+                for it in parsed_b.get("inputs") or []:
+                    seen_hashes.discard(_input_hash(str(it.get("input_data", ""))))
+                added, fatal_ref, judge_off = _ingest_candidates(parsed_b.get("inputs") or [], {})
             if fatal_ref:
                 job.error_message = "; ".join(notes[-3:]) or "Reference solution verification failed."
+                pending.extend(staged)
+                staged.clear()
                 _persist_progress("failed", job.error_message, status_override="failed")
                 job.finished_at = datetime.utcnow()
                 db.commit()
                 return serialize_testgen_job(job)
             if judge_off:
                 raise JudgeOfflineError("Judge worker offline during batch verification")
+            _recheck_pending()
 
             if added == 0:
                 consecutive_empty_batches += 1
@@ -1889,15 +1979,25 @@ def process_testgen_job(
                 break
 
         # Step 4: Enforce exact count invariant!
-        if len(staged) >= job.requested_count:
+        missing_samples = [
+            sample for sample in official_samples if not any(
+                _input_hash(t["input_data"]) == _input_hash(sample["input_data"])
+                and compare_outputs_exact(t["expected_output"], sample["sample_hint_output"])
+                for t in staged
+            )
+        ]
+        if missing_samples:
+            job.error_message = f"{len(missing_samples)} explicit statement sample(s) were not verified; repair components before publishing."
+            job.finished_at = datetime.utcnow()
+            _persist_progress("failed", job.error_message, status_override="failed")
+            return serialize_testgen_job(job)
+        if len(staged) >= job.requested_count and job.brute_verified:
             staged = select_exact_coverage_tests(staged, job.requested_count, subtasks)
-            if staged and not any(t.get("is_sample") for t in staged):
-                staged[0]["is_sample"] = True
+            pending.clear()
             # Final invariant verification: EXACT count AND every test VERIFIED
             assert len(staged) == job.requested_count
             assert all(t.get("integrity_status") == "VERIFIED" for t in staged)
-            if job.brute_verified or any(t.get("is_sample") for t in staged):
-                promote_verified_generator(db, job, staged)
+            promote_verified_generator(db, job, staged)
             job.error_message = None
             job.finished_at = datetime.utcnow()
             _persist_progress(
@@ -1957,6 +2057,8 @@ def publish_testgen_job(
     target_pid = problem_id or job.problem_id
     if not target_pid:
         raise ValueError("Job is not attached to a saved problem_id")
+    if job.problem_id is not None and job.problem_id != target_pid:
+        raise ValueError("Job belongs to a different problem")
     if job.problem_id is None:
         job.problem_id = target_pid
 
@@ -1972,6 +2074,10 @@ def publish_testgen_job(
     p = db.get(Problem, job.problem_id)
     if not p:
         raise ValueError(f"Problem #{job.problem_id} not found")
+    if strip_student_pii(p.statement_md or "") != job.statement_md:
+        raise ValueError("Problem statement changed after generation; regenerate before publishing")
+    if not job.brute_verified or _verification_key(job) not in _safe_json(job.notes_json, []):
+        raise ValueError("Job has no current independent verification evidence; regenerate before publishing")
 
     if has_official_active_or_finalized_contest(db, p.id) and not approve_contest_changes:
         job.status = "staged_contest"
@@ -2038,13 +2144,13 @@ def publish_testgen_job(
         )
         for idx, t in enumerate(staged)
     ]
-    if job.reference_solution_code and not p.reference_solution_code:
+    if job.reference_solution_code:
         p.reference_solution_code = job.reference_solution_code
-    if job.brute_solution_code and not p.brute_solution_code:
+    if job.brute_solution_code:
         p.brute_solution_code = job.brute_solution_code
-    if job.validator_code and not p.validator_code:
+    if job.validator_code:
         p.validator_code = job.validator_code
-    if job.constraints_json and not p.constraints_json:
+    if job.constraints_json:
         p.constraints_json = job.constraints_json
     if job.explicit_override:
         p.target_test_count = job.requested_count
@@ -2153,123 +2259,7 @@ def queue_incomplete_problems_for_completion(
     }
 
 
-_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
-
-
-def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
-    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
-    toks = (input_data or "").split()
-    max_val = 0
-    for tok in toks[:512]:
-        try:
-            v = abs(int(tok))
-            if v > max_val:
-                max_val = v
-        except ValueError:
-            pass
-    return len(toks), max_val
-
-
-def is_brute_eligible(
-    input_data: str,
-    *,
-    brute_domain: Optional[Dict[str, Any]] = None,
-    brute_hash: Optional[str] = None,
-) -> Tuple[bool, str]:
-    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
-
-    Prevents O(N) brute-force implementations from running on small-byte large-integer
-    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
-    """
-    toks, max_val = _parse_input_magnitude(input_data)
-    dom = brute_domain or {}
-    # Clamp AI-provided domain hints with independent safe upper bounds
-    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
-    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
-
-    if toks > safe_max_tokens:
-        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
-    if max_val > safe_max_val:
-        return False, f"max_val={max_val} > max_val={safe_max_val}"
-
-    if brute_hash:
-        with _cache_lock:
-            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if breaker is not None:
-            b_toks, b_val = breaker
-            if toks >= b_toks and max_val >= b_val:
-                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
-
-    return True, "eligible"
-
-
-def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
-    toks, max_val = _parse_input_magnitude(input_data)
-    with _cache_lock:
-        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if prev is None:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
-        else:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 # Synchronous Entrypoint (Backwards-Compatible + Enforces Exact Count!)
-_BRUTE_BREAKER_CACHE: Dict[str, Tuple[int, int]] = {}  # brute_hash -> (min_tle_tokens, min_tle_abs_val)
-
-
-def _parse_input_magnitude(input_data: str) -> Tuple[int, int]:
-    """Return `(token_count, max_abs_int_value)` for complexity-aware brute-force gating."""
-    toks = (input_data or "").split()
-    max_val = 0
-    for tok in toks[:512]:
-        try:
-            v = abs(int(tok))
-            if v > max_val:
-                max_val = v
-        except ValueError:
-            pass
-    return len(toks), max_val
-
-
-def is_brute_eligible(
-    input_data: str,
-    *,
-    brute_domain: Optional[Dict[str, Any]] = None,
-    brute_hash: Optional[str] = None,
-) -> Tuple[bool, str]:
-    """Complexity-aware brute-force eligibility check (replaces naive byte-length check).
-
-    Prevents O(N) brute-force implementations from running on small-byte large-integer
-    inputs such as N = 10^12, and enforces a per-brute-hash TLE/MLE circuit breaker.
-    """
-    toks, max_val = _parse_input_magnitude(input_data)
-    dom = brute_domain or {}
-    # Clamp AI-provided domain hints with independent safe upper bounds
-    safe_max_tokens = min(int(dom.get("max_tokens") or 256), 1000)
-    safe_max_val = min(int(dom.get("max_val") or dom.get("max_n") or 20_000), 500_000)
-
-    if toks > safe_max_tokens:
-        return False, f"tokens={toks} > max_tokens={safe_max_tokens}"
-    if max_val > safe_max_val:
-        return False, f"max_val={max_val} > max_val={safe_max_val}"
-
-    if brute_hash:
-        with _cache_lock:
-            breaker = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if breaker is not None:
-            b_toks, b_val = breaker
-            if toks >= b_toks and max_val >= b_val:
-                return False, f"circuit_breaker(tokens>={b_toks}, max_val>={b_val})"
-
-    return True, "eligible"
-
-
-def _trip_brute_breaker(brute_hash: str, input_data: str) -> None:
-    toks, max_val = _parse_input_magnitude(input_data)
-    with _cache_lock:
-        prev = _BRUTE_BREAKER_CACHE.get(brute_hash)
-        if prev is None:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (toks, max_val)
-        else:
-            _BRUTE_BREAKER_CACHE[brute_hash] = (min(prev[0], toks), min(prev[1], max_val))
 def generate_verified_tests_with_ai(
     statement_md: str,
     count: Optional[int] = None,
@@ -2325,3 +2315,4 @@ def generate_tests_with_groq(
         db=db,
     )
     return res.get("tests") or []
+

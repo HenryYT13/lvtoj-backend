@@ -1087,3 +1087,109 @@ def test_automatic_solution_disagreement_repair():
         db.execute(delete(VerifiedGeneratorRegistry))
         db.commit()
         db.close()
+
+
+
+def test_large_only_completion_batch_uses_prior_differential_evidence():
+    calls = 0
+
+    def provider(_prompt):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _spec_json(initial_tests=[_make_pair(i) for i in range(39)])
+        return json.dumps({"tests": [{"input_data": "1000000000 999999999", "category": "max_constraint"}]})
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            result = generate_verified_tests_with_ai(SUM_STATEMENT, db=db, ai_caller=provider)
+        assert calls == 2
+        assert result["status"] == "completed"
+        assert result["verified_count"] == 40
+        large = next(t for t in result["tests"] if t["input_data"] == "1000000000 999999999")
+        assert large["expected_output"] == "1999999999"
+        assert "outside safe domain" in large["validation_detail"]
+    finally:
+        db.close()
+
+
+def test_large_only_batch_without_prior_evidence_is_not_verified():
+    from app.testgen_service import verify_and_build_generated_tests
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            result = verify_and_build_generated_tests({
+                "constraints_json": json.dumps(CONSTRAINTS_SUM),
+                "validator_py": VALIDATOR_SUM_PY,
+                "solution_py": REF_SUM_PY,
+                "brute_py": BRUTE_SUM_PY,
+                "inputs": [{"input_data": "1000000000 999999999"}],
+            }, count=1, db=db)
+        assert result["verified_count"] == 0
+        assert not result["brute_verified"]
+        assert result["verification_status"] != "VERIFIED"
+    finally:
+        db.close()
+
+
+def test_duplicate_only_generator_round_does_not_stop_local_replenishment():
+    db = SessionLocal()
+    gen = "def generate_case(category, seed):\n    return '1 2'\n"
+    try:
+        with _mock_sandbox(), patch(
+            "app.testgen_service._run_programmatic_generator_in_sandbox",
+            side_effect=[[_make_pair(0)], [_make_pair(i) for i in range(1, 40)]],
+        ) as local:
+            result = generate_verified_tests_with_ai(
+                SUM_STATEMENT, db=db,
+                ai_caller=lambda _p: _spec_json(initial_tests=[_make_pair(0)], generator_py=gen),
+            )
+        assert local.call_count == 2
+        assert result["status"] == "completed" and result["verified_count"] == 40
+    finally:
+        db.close()
+
+
+def test_preserved_unverified_outputs_are_recomputed_before_counting():
+    db = SessionLocal()
+    p = _make_problem(db, "TG_RECHECK_LEGACY", num_tests=2)
+    try:
+        p.test_cases[0].integrity_status = "UNVERIFIED"
+        p.test_cases[0].expected_output = "999999"
+        db.commit()
+        job = create_or_get_testgen_job(db, statement_md=SUM_STATEMENT, count=4,
+                                       problem_id=p.id, preserve_existing_tests=True)
+        assert job.verified_count == 0
+        with _mock_sandbox():
+            result = process_testgen_job(db, job.id, ai_caller=lambda _p: _spec_json(
+                initial_tests=[_make_pair(100), _make_pair(101)]))
+        assert result["status"] == "completed"
+        assert result["verified_count"] == 4
+        assert any(t["input_data"] == "1 2" and t["expected_output"] == "3" for t in result["tests"])
+        # Generation does not mutate the live suite; publication is separate.
+        assert db.get(Problem, p.id).test_cases[0].expected_output == "999999"
+    finally:
+        db.execute(delete(TestGenerationJob))
+        db.delete(p)
+        db.commit()
+        db.close()
+
+
+def test_statement_table_samples_override_model_sample_hints():
+    statement = SUM_STATEMENT + "\n| SUM.INP | SUM.OUT |\n| --- | --- |\n| 1 2 | 3 |\n"
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            result = generate_verified_tests_with_ai(
+                statement, count=2, db=db,
+                ai_caller=lambda _p: _spec_json(initial_tests=[
+                    {"input_data": "1 2", "is_sample": True, "sample_expected_output": "999"},
+                    _make_pair(10),
+                ]),
+            )
+        assert result["status"] == "completed"
+        assert next(t for t in result["tests"] if t["input_data"] == "1 2")["expected_output"] == "3"
+    finally:
+        db.close()
