@@ -760,7 +760,7 @@ def get_testgen_config(_: User = Depends(require_admin)):
 
 
 @router.post("/generate-tests", response_model=GenerateTestsResponse)
-async def generate_tests_for_problem(
+def generate_tests_for_problem(
     req: GenerateTestsRequest,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
