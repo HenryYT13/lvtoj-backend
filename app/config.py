@@ -1,9 +1,52 @@
 import os
+import secrets
+import sys
+import tempfile
 from urllib.parse import urlsplit
 
 _BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _ENV_PATH = os.path.join(_BACKEND_DIR, ".env")
-if os.path.exists(_ENV_PATH):
+# pytest imports test modules (and therefore this module) before running fixtures.
+# Never permit a pytest process to fall through to the production .env.
+TEST_MODE = os.getenv("LVTOJ_TEST_MODE", "").strip() == "1"
+if "pytest" in sys.modules and not TEST_MODE:
+    raise RuntimeError("Unsafe pytest configuration: load the repository conftest.py before importing app.config")
+
+if TEST_MODE:
+    # Always create a fresh directory ourselves; never trust a caller-supplied
+    # DATABASE_URL or backup path, which could refer to production.
+    _test_temp = tempfile.TemporaryDirectory(prefix="lvtoj-pytest-")
+    TEST_DATA_DIR = _test_temp.name
+    _test_settings = {
+        "DATABASE_URL": "sqlite:///" + os.path.join(TEST_DATA_DIR, "oj.db"),
+        "BACKUP_LOCAL_DIR": os.path.join(TEST_DATA_DIR, "backups"),
+        "SECRET_KEY": secrets.token_hex(32),
+        "ADMIN_USERNAME": "admin",
+        "ADMIN_PASSWORD": "admin123",
+        "CORS_ORIGINS": "http://localhost:5173",
+        "PUBLIC_BASE_URL": "http://localhost:8000",
+        "DEFAULT_TEST_COUNT": "40",
+        "MAX_TEST_COUNT": "100",
+        "TESTGEN_BATCH_SIZE_MIN": "5",
+        "TESTGEN_BATCH_SIZE_MAX": "10",
+        "TESTGEN_MAX_BATCH_ROUNDS": "12",
+        "TESTGEN_MAX_ATTEMPTS": "5",
+        "DISABLE_TEST_INTEGRITY_WORKER": "1",
+    }
+    for _name in (
+        "POCKETBASE_URL", "POCKETBASE_ADMIN_EMAIL", "POCKETBASE_ADMIN_PASSWORD",
+        "POCKETBASE_BACKUP_EMAIL", "POCKETBASE_BACKUP_PASSWORD",
+        "BACKUP_ENCRYPTION_KEY", "BACKUP_ASSET_DIRS", "BACKUP_SECONDARY_DIR",
+        "BACKUP_INSTANCE_NAME", "POCKETBASE_BACKUP_COLLECTION",
+        "GROQ_API_KEY", "DEEPSEEK_API_KEY", "JUDGE_SERVER_URL", "JUDGE_NODES",
+        "JUDGE_API_TOKEN", "VPS_JUDGE_URL", "VPS_JUDGE_TOKEN",
+        "GOOGLE_CLIENT_ID", "DISCORD_WEBHOOK_URL", "DISCORD_BOT_TOKEN",
+        "DISCORD_CHANNEL_ID", "DISCORD_PING_USER_ID", "DISCORD_PUBLIC_KEY",
+        "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "ZALO_BOT_TOKEN",
+    ):
+        _test_settings[_name] = ""
+    os.environ.update(_test_settings)
+elif os.path.exists(_ENV_PATH):
     try:
         with open(_ENV_PATH, "r", encoding="utf-8") as _f:
             for _line in _f:

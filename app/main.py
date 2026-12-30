@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy import text
 
-from .config import CORS_ORIGINS
+from .config import CORS_ORIGINS, TEST_MODE
 from .database import Base, SessionLocal, engine
 from .pb_sync import attach_pb_listeners, sync_from_pocketbase
 from .routers import auth, backup, comments, contests, discord, exams, leaderboard, notifications, playground, problems, settings, submissions, test_integrity, users
@@ -290,8 +290,9 @@ with engine.connect() as conn:
         print(f"[migration warning] exam titles: {e}")
 
 app = FastAPI(title="School OJ API", version="1.1.0")
-sync_from_pocketbase(SessionLocal)
-attach_pb_listeners(SessionLocal)
+if not TEST_MODE:
+    sync_from_pocketbase(SessionLocal)
+    attach_pb_listeners(SessionLocal)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
@@ -330,7 +331,8 @@ async def add_no_cache_headers(request, call_next):
 for r in (auth, backup, problems, contests, exams, submissions, leaderboard, users, comments, playground, discord, notifications, settings, test_integrity):
     app.include_router(r.router)
 
-start_integrity_worker()
+if not TEST_MODE:
+    start_integrity_worker()
 
 
 @app.get("/api/health")
@@ -565,5 +567,6 @@ def _scheduler_loop():
 
 
 import threading as _threading
-_scheduler_thread = _threading.Thread(target=_scheduler_loop, daemon=True)
-_scheduler_thread.start()
+if not TEST_MODE:
+    _scheduler_thread = _threading.Thread(target=_scheduler_loop, daemon=True)
+    _scheduler_thread.start()
