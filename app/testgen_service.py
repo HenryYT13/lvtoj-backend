@@ -1651,6 +1651,21 @@ def process_testgen_job(
             changed = True
         if changed:
             db.commit()
+            if staged:
+                prev_inputs = [
+                    {
+                        "input_data": t["input_data"],
+                        "is_sample": t.get("is_sample", False),
+                        "category": t.get("category", "random"),
+                        "note": t.get("note", ""),
+                        "subtask": t.get("subtask"),
+                    }
+                    for t in staged
+                ]
+                staged.clear()
+                seen_hashes.clear()
+                notes.append("Revalidating previously staged tests against repaired reference/brute-force solution.")
+                _ingest_candidates(prev_inputs, {})
         return changed
 
     try:
@@ -1766,7 +1781,7 @@ def process_testgen_job(
 
         # Step 2: Programmatic generator inside sandbox with local deterministic seed retries + targeted self-repair
         local_gen_round = 0
-        while len(staged) < job.requested_count and job.generator_code and local_gen_round < 3:
+        while len(staged) < job.requested_count and job.generator_code and local_gen_round < 5:
             local_gen_round += 1
             needed = job.requested_count - len(staged)
             _persist_progress(
@@ -1775,8 +1790,8 @@ def process_testgen_job(
             )
             prog_candidates = _run_programmatic_generator_in_sandbox(
                 job.generator_code,
-                needed=needed,
-                seed_offset=100 * job.attempts + 50 * local_gen_round + len(staged) + 1,
+                needed=max(needed, 16) if needed <= 8 else needed,
+                seed_offset=1000 * job.attempts + 137 * local_gen_round + len(staged) + 1,
                 subtasks=subtasks,
                 db=db,
             )
