@@ -516,6 +516,40 @@ def generate_case(category, seed):
 
 
 # ---------------------------------------------------------------------------
+# 17. Automatic reference/brute-force disagreement repair
+# ---------------------------------------------------------------------------
+def test_automatic_solution_disagreement_repair():
+    from app.models import VerifiedGeneratorRegistry
+    calls = {"n": 0}
+    gen_py = "def generate_case(category, seed):\n    return f'{seed + 1} {seed + 2}'\n"
+
+    def repair_sol_ai(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Initial spec has a buggy brute_py (BAD_BRUTE_PY)
+            return _spec_json(
+                initial_tests=[_make_pair(0, is_sample=True)],
+                ref_py=REF_SUM_PY,
+                brute_py=BAD_BRUTE_PY,
+                generator_py=gen_py,
+            )
+        assert "FAILURE / DISAGREEMENT DIAGNOSTIC" in prompt
+        return json.dumps({"solution_py": REF_SUM_PY, "brute_py": BRUTE_SUM_PY})
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            res = generate_verified_tests_with_ai(SUM_STATEMENT, db=db, ai_caller=repair_sol_ai)
+        assert res["status"] == "completed"
+        assert res["verified_count"] == 40
+        assert calls["n"] == 2
+    finally:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # 5. Scenario: AI returns >40 tests (52) -> selects exact 40 preserving coverage
 # ---------------------------------------------------------------------------
 def test_ai_returns_more_than_40_selects_exact_40_preserving_coverage():
@@ -1015,6 +1049,40 @@ def generate_case(category, seed):
 
         # 3) Statement modification invalidates incompatible registry entry
         assert lookup_verified_generator(db, SUM_STATEMENT + "\n<!-- changed -->") is None
+    finally:
+        db.execute(delete(VerifiedGeneratorRegistry))
+        db.commit()
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 17. Automatic reference/brute-force disagreement repair
+# ---------------------------------------------------------------------------
+def test_automatic_solution_disagreement_repair():
+    from app.models import VerifiedGeneratorRegistry
+    calls = {"n": 0}
+    gen_py = "def generate_case(category, seed):\n    return f'{seed + 1} {seed + 2}'\n"
+
+    def repair_sol_ai(prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Initial spec has a buggy brute_py (BAD_BRUTE_PY)
+            return _spec_json(
+                initial_tests=[_make_pair(0, is_sample=True)],
+                ref_py=REF_SUM_PY,
+                brute_py=BAD_BRUTE_PY,
+                generator_py=gen_py,
+            )
+        assert "FAILURE / DISAGREEMENT DIAGNOSTIC" in prompt
+        return json.dumps({"solution_py": REF_SUM_PY, "brute_py": BRUTE_SUM_PY})
+
+    db = SessionLocal()
+    try:
+        with _mock_sandbox():
+            res = generate_verified_tests_with_ai(SUM_STATEMENT, db=db, ai_caller=repair_sol_ai)
+        assert res["status"] == "completed"
+        assert res["verified_count"] == 40
+        assert calls["n"] == 2
     finally:
         db.execute(delete(VerifiedGeneratorRegistry))
         db.commit()

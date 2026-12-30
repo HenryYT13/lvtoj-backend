@@ -1090,6 +1090,41 @@ JSON SCHEMA:
 """
 
 
+def _build_solution_repair_prompt(
+    statement_md: str,
+    *,
+    solution_py: Optional[str],
+    brute_py: Optional[str],
+    disagreement_note: str,
+) -> str:
+    return f"""You are repairing a reference or brute-force solution after differential verification failed.
+Analyze the problem statement, both solutions, and the exact failure/disagreement below, then return ONLY ONE valid JSON object containing the repaired `"solution_py"` and/or `"brute_py"`.
+
+FAILURE / DISAGREEMENT DIAGNOSTIC:
+{disagreement_note}
+
+CURRENT solution_py:
+```python
+{solution_py or ""}
+```
+
+CURRENT brute_py:
+```python
+{brute_py or ""}
+```
+
+CRITICAL RULES:
+- Re-read the problem statement carefully and determine which solution is mathematically wrong (or if both have edge-case bugs).
+- Fix the buggy implementation(s) so they agree 100% on all valid inputs and match the statement samples.
+- Return ONLY raw valid JSON: {{"solution_py": "...", "brute_py": "..."}}.
+
+PROBLEM STATEMENT:
+---
+{statement_md.strip()}
+---
+"""
+
+
 def _build_repair_prompt(
     statement_md: str,
     *,
@@ -1583,9 +1618,44 @@ def process_testgen_job(
                     job.rejected_count += 1
         return added, bool(v_res.get("fatal_reference_error")), bool(v_res.get("judge_offline"))
 
+    sol_repair_attempts = 0
+    max_sol_repair_attempts = 2
+
+    def _try_solution_repair(disagreement_note: str) -> bool:
+        nonlocal sol_repair_attempts
+        if sol_repair_attempts >= max_sol_repair_attempts:
+            return False
+        sol_repair_attempts += 1
+        _persist_progress(
+            "repairing_components",
+            f"Repairing conflicting reference/brute-force solution (attempt {sol_repair_attempts}/{max_sol_repair_attempts})...",
+        )
+        raw_rep = _call_ai(
+            _build_solution_repair_prompt(
+                job.statement_md,
+                solution_py=job.reference_solution_code,
+                brute_py=job.brute_solution_code,
+                disagreement_note=disagreement_note,
+            )
+        )
+        job.batch_rounds_used += 1
+        if not raw_rep:
+            return False
+        rep = _parse_bundle_from_text(raw_rep)
+        changed = False
+        if rep.get("solution_py"):
+            job.reference_solution_code = rep["solution_py"]
+            changed = True
+        if rep.get("brute_py"):
+            job.brute_solution_code = rep["brute_py"]
+            changed = True
+        if changed:
+            db.commit()
+        return changed
+
     try:
         # Step 0: Persistent Verified Generator Registry lookup (0 AI requests on cache hit!)
-        if not job.reference_solution_code:
+        if not job.reference_solution_code and ai_caller is None:
             reg = lookup_verified_generator(db, job.statement_md)
             if reg is not None:
                 job.constraints_json = reg.constraints_json
@@ -1629,11 +1699,17 @@ def process_testgen_job(
 
             _, fatal_ref, judge_off = _ingest_candidates(parsed.get("inputs") or [], parsed)
             if fatal_ref:
-                job.error_message = "; ".join(notes[-3:]) or "Reference solution failed sandbox verification."
-                _persist_progress("failed", job.error_message, status_override="failed")
-                job.finished_at = datetime.utcnow()
-                db.commit()
-                return serialize_testgen_job(job)
+                diag_note = "; ".join(notes[-3:]) or "Reference solution failed sandbox verification."
+                if _try_solution_repair(diag_note):
+                    for it in (parsed.get("inputs") or []):
+                        seen_hashes.discard(_input_hash(str(it.get("input_data", ""))))
+                    _, fatal_ref, judge_off = _ingest_candidates(parsed.get("inputs") or [], parsed)
+                if fatal_ref:
+                    job.error_message = diag_note
+                    _persist_progress("failed", job.error_message, status_override="failed")
+                    job.finished_at = datetime.utcnow()
+                    db.commit()
+                    return serialize_testgen_job(job)
             if judge_off:
                 raise JudgeOfflineError("Judge worker offline during test verification")
 
@@ -1708,11 +1784,17 @@ def process_testgen_job(
                 break
             added_prog, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
             if fatal_ref:
-                job.error_message = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
-                _persist_progress("failed", job.error_message, status_override="failed")
-                job.finished_at = datetime.utcnow()
-                db.commit()
-                return serialize_testgen_job(job)
+                diag_note = "; ".join(notes[-3:]) or "Reference verification failed on programmatic tests."
+                if _try_solution_repair(diag_note):
+                    for it in prog_candidates:
+                        seen_hashes.discard(_input_hash(str(it.get("input_data", ""))))
+                    added_prog, fatal_ref, judge_off = _ingest_candidates(prog_candidates, {})
+                if fatal_ref:
+                    job.error_message = diag_note
+                    _persist_progress("failed", job.error_message, status_override="failed")
+                    job.finished_at = datetime.utcnow()
+                    db.commit()
+                    return serialize_testgen_job(job)
             if judge_off:
                 raise JudgeOfflineError("Judge worker offline during programmatic verification")
             _persist_progress(
