@@ -130,6 +130,8 @@ def get_sqlite_db_path() -> str:
     url = config.DATABASE_URL or ""
     if url.startswith("sqlite:///"):
         return os.path.abspath(url[len("sqlite:///"):])
+    if config.TEST_MODE:
+        raise RuntimeError("Refusing production SQLite fallback in pytest")
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "oj.db"))
 
 
@@ -488,7 +490,8 @@ def discover_external_asset_dirs() -> List[Tuple[str, str]]:
             seen.add(ap)
             candidates.append((f"configured_{idx}_{os.path.basename(ap) or 'assets'}", ap))
 
-    for rel in ("data/uploads", "uploads", "static"):
+    # Test backups must not discover real repository assets by default.
+    for rel in (() if config.TEST_MODE else ("data/uploads", "uploads", "static")):
         ap = os.path.abspath(os.path.join(backend_dir, rel))
         if os.path.isdir(ap) and ap not in seen:
             seen.add(ap)
